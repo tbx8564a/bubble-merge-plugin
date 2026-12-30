@@ -1,12 +1,13 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 候选版 v1.3（未编译，等 Tian 确认描边图）
+// 消息合并分组圆角气泡插件 — v1.4（分组只看相邻行，不依赖头像信号）
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
 //   TextMessageCellView 内有一个普通 UIView 气泡容器
 //   （接收 frame.x≈62 / 发送靠右），内含 YYAsyncImageView（气泡背景图，
 //   带小尾巴、宽比容器多 5pt）、RichTextView（文字）、UILabel（时间小字）。
-//   头像 MMHeadImageView：接收 x=12 / 发送 x=364；连发时只有最后一 条有头像。
+//   头像 MMHeadImageView：接收 x=12 / 发送 x=364。注意头像只在主题盒子
+//   开消息合并时才连发隐藏，关合并时每条都有，不能拿它判分组。
 //   时间分隔是独立的 ChatTimeCellView。
 //
 // 本版做法：
@@ -15,7 +16,9 @@
 //     （大 20.5pt / 小 4.5pt，2026-12-30 按 Tian 的 Muse 截图逐像素拟合；
 //     不再纵向扩展，扩展 5pt 会让连发气泡互相重叠；文字/时间原位不动），
 //     不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
-//   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
+//   - 分组判断（v1.4）：只看 tableView 相邻行——相邻行是同侧
+//     TextMessageCellView 且中间无 ChatTimeCellView 即同组；
+//     头像信号不作必要条件（关主题盒子合并时每条都有头像，旧判法全失效）。
 //   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
 //     自绘调色页：发送/接收 + 亮/深四项一页切换，Hex/色板/色相条/RGBA
 //     滑杆/预设色/底部3条连发气泡预览，确认才保存、取消不保存，
@@ -64,10 +67,10 @@ static void BMLog(NSString *line) {
 }
 
 typedef NS_ENUM(NSInteger, BMGroupPosition) {
-    BMGroupSingle = 0,  // 单条：四角全大
-    BMGroupFirst  = 1,  // 连发第一条：四角全大
-    BMGroupMiddle = 2,  // 连发中间条：靠头像上角小，下角大
-    BMGroupLast   = 3   // 连发最后一 条：靠头像上角小，下角大
+    BMGroupSingle = 0,  // 单条：四角全大（胶囊）
+    BMGroupFirst  = 1,  // 连发第一条：靠头像下边角小，其余大
+    BMGroupMiddle = 2,  // 连发中间条：靠头像上下边角都小
+    BMGroupLast   = 3   // 连发最后一条：靠头像上边角小，其余大
 };
 
 #pragma mark - 颜色设置（NSUserDefaults）
@@ -147,10 +150,6 @@ static UIView *BMFindSubview(UIView *view, NSString *className) {
     return nil;
 }
 
-static BOOL BMHasAvatar(UIView *cellView) {
-    return BMFindSubview(cellView, @"MMHeadImageView") != nil;
-}
-
 // 群聊里一组第一条带昵称标签
 static BOOL BMHasNameLabel(UIView *cellView) {
     return BMFindSubview(cellView, @"MMCPLabel") != nil;
@@ -163,14 +162,16 @@ static BOOL BMIsSendContainer(UIView *container, UIView *cellView) {
 
 #pragma mark - 分组判断
 
-// 邻居 cell 的信息：是否时间分隔、是否同侧、是否有头像
-// 返回 NO 表示邻居不存在/识别不了（视为断开）
+// 邻居 cell 的信息：是否时间分隔、是否文本消息、同侧方向、是否带群聊昵称标签。
+// 返回 NO 表示邻居不存在/屏外不可见/识别不了（该侧视为断开，按单条侧处理）。
+// 只认 TextMessageCellView：图片/语音/分享等其他 cell 一律断开同组。
 static BOOL BMNeighborInfo(UITableView *table, NSIndexPath *indexPath,
-                           BOOL *outIsTime, BOOL *outIsSend, BOOL *outHasAvatar) {
-    *outIsTime = NO; *outIsSend = NO; *outHasAvatar = NO;
+                           BOOL *outIsTime, BOOL *outIsText,
+                           BOOL *outIsSend, BOOL *outHasName) {
+    *outIsTime = NO; *outIsText = NO; *outIsSend = NO; *outHasName = NO;
     if (!table || !indexPath) return NO;
-    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath];
-    if (!cell) return NO; // 不可见（屏外），识别不了
+    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath]; // 只读可见 cell，不创建
+    if (!cell) return NO; // 屏外拿不到，视为断开
     for (UIView *sub in cell.contentView.subviews) {
         NSString *name = NSStringFromClass([sub class]);
         if (![name hasSuffix:@"CellView"]) continue;
@@ -178,18 +179,13 @@ static BOOL BMNeighborInfo(UITableView *table, NSIndexPath *indexPath,
             *outIsTime = YES;
             return YES;
         }
-        *outHasAvatar = BMHasAvatar(sub);
-        UIView *avatar = BMFindSubview(sub, @"MMHeadImageView");
-        if (avatar) {
-            *outIsSend = avatar.frame.origin.x > 100;
-            return YES;
-        }
+        if (![name isEqualToString:@"TextMessageCellView"]) return YES; // 非文本，断开
         UIView *container = BMBubbleContainer(sub);
-        if (container) {
-            *outIsSend = BMIsSendContainer(container, sub);
-            return YES;
-        }
-        return NO; // 识别不了的 cell 类型，视为断开
+        if (!container) return NO; // 容器识别不了，视为断开
+        *outIsText = YES;
+        *outIsSend = BMIsSendContainer(container, sub); // 容器中心定发送/接收
+        *outHasName = BMHasNameLabel(sub);
+        return YES;
     }
     return NO;
 }
@@ -206,31 +202,28 @@ static BMGroupPosition BMGroupPositionForCellView(UIView *cellView, BOOL isSend)
     NSIndexPath *indexPath = [table indexPathForCell:cell];
     if (!indexPath) return BMGroupSingle;
 
-    BOOL hasAvatar = BMHasAvatar(cellView);
-
-    // 上一条同组？
+    // 上一条同组？只看相邻行：同侧文本消息即同组，不看头像。
+    // 本条带群聊昵称标签 = 新组开头（换人了），与上一条断开。
     BOOL prevSame = NO;
     if (indexPath.row > 0 && !BMHasNameLabel(cellView)) {
-        BOOL isTime, nSend, nAvatar;
+        BOOL isTime, isText, nSend, nName;
         NSIndexPath *prev = [NSIndexPath indexPathForRow:indexPath.row - 1
                                                inSection:indexPath.section];
-        if (BMNeighborInfo(table, prev, &isTime, &nSend, &nAvatar)) {
-            // 上一条有头像 = 它是上一组最后一 条，本条是新组开头
-            prevSame = !isTime && (nSend == isSend) && !nAvatar;
+        if (BMNeighborInfo(table, prev, &isTime, &isText, &nSend, &nName)) {
+            prevSame = !isTime && isText && (nSend == isSend);
         }
     }
 
-    // 下一条同组？本条有头像 = 本组最后一 条（微信连发合并规则，探针实测）
+    // 下一条同组？同理只看相邻行；下一条带昵称标签 = 它是新组开头，断开。
+    // 下一条屏外拿不到时视为断开（本条按组尾/单条处理），滚动进来后
+    // 邻居修正会重跑可见 cell 自动纠正。
     BOOL nextSame = NO;
-    if (!hasAvatar) {
-        BOOL isTime, nSend, nAvatar;
+    {
+        BOOL isTime, isText, nSend, nName;
         NSIndexPath *next = [NSIndexPath indexPathForRow:indexPath.row + 1
                                                inSection:indexPath.section];
-        if (BMNeighborInfo(table, next, &isTime, &nSend, &nAvatar)) {
-            nextSame = !isTime && (nSend == isSend);
-        } else {
-            // 下一条屏外看不见：无头像本身说明后面还有同组消息，先信任头像信号
-            nextSame = YES;
+        if (BMNeighborInfo(table, next, &isTime, &isText, &nSend, &nName)) {
+            nextSame = !isTime && isText && (nSend == isSend) && !nName;
         }
     }
 
@@ -1262,7 +1255,7 @@ static CGFloat BM_heightForRow(UIViewController *self, SEL _cmd,
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v1.2 loaded ===");
+        BMLog(@"=== BubbleMerge v1.4 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
