@@ -1,155 +1,501 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 第一版探针
+// 消息合并分组圆角气泡插件 — 正式版 v0.2
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
-// 原则：所有微信类用 NSClassFromString 动态查找，找不到就跳过，绝不崩；
-//       不改任何 UI，只打日志到沙盒 Documents/BubbleMergeProbe.log
-// 注意：下方候选类名来自旧版本公开资料，8.0.81 是否存在【未验证】，探针就是为验证。
+//
+// 探针实测结构（2026-12-30，微信 8.0.81）：
+//   TextMessageCellView 内有一个普通 UIView 气泡容器
+//   （接收 frame.x≈62 / 发送靠右），内含 YYAsyncImageView（气泡背景图，
+//   带小尾巴、宽比容器多 5pt）、RichTextView（文字）、UILabel（时间小字）。
+//   头像 MMHeadImageView：接收 x=12 / 发送 x=364；连发时只有最后一 条有头像。
+//   时间分隔是独立的 ChatTimeCellView。
+//
+// 本版做法：
+//   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
+//   - 隐藏 YYAsyncImageView 背景图，容器 backgroundColor 改色，
+//     CAShapeLayer mask 做 Muse 形状分组圆角（大 20pt / 小 6pt）。
+//   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
+//   - 改色设置：聊天页三指长按弹出选色（发送/接收分别选），存 NSUserDefaults。
+//
+// 轻量化（硬要求：不发热）：
+//   - 无轮询、无定时器；只在 cell layoutSubviews 时处理。
+//   - 状态缓存：容器尺寸/位置/颜色版本没变就直接跳过，滑动不重复计算。
+//   - mask 路径按 尺寸+位置+方向 缓存复用。
+//   - 邻居修正用 dispatch_async 合并成一轮可见 cell 检查，不逐个重复跑。
+//   - 日志默认关，不写文件。
+//
+// 不崩原则：所有微信类 NSClassFromString 动态查找，找不到就跳过；
+//           识别不了的气泡容器原样不动。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
-#pragma mark - 日志
+#pragma mark - 常量
 
-static NSString *BMLogPath(void) {
-    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    return [dirs.firstObject stringByAppendingPathComponent:@"BubbleMergeProbe.log"];
-}
+static const CGFloat kBMBigRadius   = 20.0;
+static const CGFloat kBMSmallRadius = 6.0;
 
-static void BMLog(NSString *format, ...) {
-    va_list args; va_start(args, format);
-    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
-    va_end(args);
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:BMLogPath()];
-    if (!fh) {
-        [line writeToFile:BMLogPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        return;
-    }
-    [fh seekToEndOfFile];
-    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [fh closeFile];
-}
+static Class BMTextCellClass = Nil;
 
-#pragma mark - 设置（预留：气泡颜色自定义）
-// 默认发送黑、接收白；存 NSUserDefaults。设置入口第二版再接，本版仅预留读写。
-
-static UIColor *BMColorForKey(NSString *key, UIColor *fallback) {
-    NSData *data = [[NSUserDefaults standardUserDefaults] dataForKey:key];
-    if (data) {
-        UIColor *c = [NSKeyedUnarchiver unarchivedObjectOfClass:[UIColor class] fromData:data error:nil];
-        if (c) return c;
-    }
-    return fallback;
-}
-static UIColor *BMSendColor(void)   { return BMColorForKey(@"BM_sendColor",   [UIColor colorWithWhite:0.07 alpha:1]); }
-static UIColor *BMRecvColor(void)   { return BMColorForKey(@"BM_recvColor",   [UIColor colorWithWhite:0.96 alpha:1]); }
-static void BMSetColor(NSString *key, UIColor *color) {
-    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:color requiringSecureCoding:NO error:nil];
-    [[NSUserDefaults standardUserDefaults] setObject:data forKey:key];
-}
-
-#pragma mark - 分组圆角（预留骨架，第二版启用）
-// position: 0=单条 1=第一条 2=中间 3=最后一条；isSend=发送方（头像在右）
-// Muse 形状：三个角大圆角(20pt)，靠头像侧相邻角小圆角(6pt)
 typedef NS_ENUM(NSInteger, BMGroupPosition) {
-    BMGroupSingle = 0, BMGroupFirst = 1, BMGroupMiddle = 2, BMGroupLast = 3
+    BMGroupSingle = 0,  // 单条：靠头像下角小
+    BMGroupFirst  = 1,  // 连发第一条：靠头像下角小
+    BMGroupMiddle = 2,  // 连发中间条：靠头像上下都小
+    BMGroupLast   = 3   // 连发最后一 条：靠头像上角小、下角大
 };
 
-static void BMApplyGroupedCorners(UIView *bubbleView, BMGroupPosition pos, BOOL isSend) {
-    // 【未验证骨架】第二版在确认气泡视图后启用；本版不调用。
-    CGFloat big = 20.0, small = 6.0;
-    CGFloat tl = big, tr = big, br = big, bl = big;
-    if (isSend) { // 头像在右：右上/右下按分组收小
-        if (pos == BMGroupFirst || pos == BMGroupMiddle) br = small;
-        if (pos == BMGroupMiddle || pos == BMGroupLast)  tr = small;
-        if (pos == BMGroupSingle) br = small;
-    } else {      // 头像在左：左上/左下按分组收小
-        if (pos == BMGroupFirst || pos == BMGroupMiddle) bl = small;
-        if (pos == BMGroupMiddle || pos == BMGroupLast)  tl = small;
-        if (pos == BMGroupSingle) bl = small;
-    }
-    CGRect r = bubbleView.bounds;
-    UIBezierPath *path = [UIBezierPath bezierPath];
-    [path moveToPoint:CGPointMake(r.origin.x + tl, r.origin.y)];
-    [path addLineToPoint:CGPointMake(CGRectGetMaxX(r) - tr, r.origin.y)];
-    [path addArcWithCenter:CGPointMake(CGRectGetMaxX(r) - tr, r.origin.y + tr) radius:tr startAngle:-M_PI_2 endAngle:0 clockwise:YES];
-    [path addLineToPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r) - br)];
-    [path addArcWithCenter:CGPointMake(CGRectGetMaxX(r) - br, CGRectGetMaxY(r) - br) radius:br startAngle:0 endAngle:M_PI_2 clockwise:YES];
-    [path addLineToPoint:CGPointMake(r.origin.x + bl, CGRectGetMaxY(r))];
-    [path addArcWithCenter:CGPointMake(r.origin.x + bl, CGRectGetMaxY(r) - bl) radius:bl startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
-    [path addLineToPoint:CGPointMake(r.origin.x, r.origin.y + tl)];
-    [path addArcWithCenter:CGPointMake(r.origin.x + tl, r.origin.y + tl) radius:tl startAngle:M_PI endAngle:M_PI*1.5 clockwise:YES];
-    [path closePath];
-    CAShapeLayer *mask = [CAShapeLayer layer];
-    mask.path = path.CGPath;
-    bubbleView.layer.mask = mask;
-    // 改色预留：气泡为 UIImageView 时用 tint/overlay，第二版按探针结果定
-    (void)BMSendColor; (void)BMRecvColor; (void)BMSetColor;
+#pragma mark - 颜色设置（NSUserDefaults）
+
+static NSInteger BMColorVersion = 0; // 改色后 +1，令状态缓存失效
+
+static UIColor *BMCustomColor(NSString *key) {
+    NSData *data = [[NSUserDefaults standardUserDefaults] dataForKey:key];
+    if (!data) return nil;
+    return [NSKeyedUnarchiver unarchivedObjectOfClass:[UIColor class]
+                                               fromData:data error:nil];
 }
 
-#pragma mark - 探针：类名存在性
+static void BMSetCustomColor(NSString *key, UIColor *color) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (color) {
+        NSData *data = [NSKeyedArchiver archivedDataWithRootObject:color
+                                              requiringSecureCoding:NO error:nil];
+        [ud setObject:data forKey:key];
+    } else {
+        [ud removeObjectForKey:key]; // 恢复默认
+    }
+}
 
-static void BMProbeClasses(void) {
-    // 候选类名：旧资料出处，8.0.81【未验证】
-    NSArray *candidates = @[
-        @"BaseMsgContentViewController", @"MMTableView", @"ChatTableViewCell",
-        @"TextMessageCellView", @"TextMessageViewModel", @"CommonMessageViewModel",
-        @"BaseMessageViewModel", @"CMessageWrap", @"CMessageMgr",
-        @"CommonMessageCellView" // 公开资料查不到，一并探
-    ];
-    for (NSString *name in candidates) {
-        Class cls = NSClassFromString(name);
-        BMLog(@"[class] %@ -> %@", name, cls ? NSStringFromClass(cls) : @"NOT FOUND");
-        if (cls) {
-            // 记录父类链，帮助判断结构
-            NSMutableArray *chain = [NSMutableArray array];
-            for (Class c = cls; c; c = class_getSuperclass(c)) [chain addObject:NSStringFromClass(c)];
-            BMLog(@"[class] %@ chain: %@", name, [chain componentsJoinedByString:@" < "]);
+// 默认：发送黑 / 接收白（深色模式接收深灰，避免刺眼）
+static UIColor *BMSendColor(void) {
+    return BMCustomColor(@"BM_sendColor") ?: [UIColor colorWithWhite:0.07 alpha:1];
+}
+static UIColor *BMRecvColor(void) {
+    UIColor *custom = BMCustomColor(@"BM_recvColor");
+    if (custom) return custom;
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:0.16 alpha:1]
+            : [UIColor colorWithWhite:0.96 alpha:1];
+    }];
+}
+
+// 按背景亮度选文字色：亮底黑字，暗底白字
+static UIColor *BMTextColorForBackground(UIColor *bg, UITraitCollection *trait) {
+    UIColor *resolved = [bg resolvedColorWithTraitCollection:trait];
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![resolved getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat w = 0;
+        [resolved getWhite:&w alpha:&a];
+        r = g = b = w;
+    }
+    CGFloat luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+    return luminance > 0.6 ? [UIColor blackColor] : [UIColor whiteColor];
+}
+
+#pragma mark - 视图识别（全部动态，不依赖私有头文件）
+
+static BOOL BMClassNameIs(UIView *view, NSString *name) {
+    return [NSStringFromClass([view class]) isEqualToString:name];
+}
+
+// 气泡容器：cellView 直接子视图、类名恰为 UIView、内含 YYAsyncImageView、
+// 尺寸像气泡、靠顶部（y 小，排除引用回复等下方区域）
+static UIView *BMBubbleContainer(UIView *cellView) {
+    for (UIView *sub in cellView.subviews) {
+        if (!BMClassNameIs(sub, @"UIView")) continue;
+        CGRect f = sub.frame;
+        if (f.size.width < 40 || f.size.height < 30 || f.origin.y > 20) continue;
+        for (UIView *inner in sub.subviews) {
+            if (BMClassNameIs(inner, @"YYAsyncImageView")) return sub;
+        }
+    }
+    return nil;
+}
+
+static UIView *BMFindSubview(UIView *view, NSString *className) {
+    for (UIView *sub in view.subviews) {
+        if (BMClassNameIs(sub, className)) return sub;
+    }
+    return nil;
+}
+
+static BOOL BMHasAvatar(UIView *cellView) {
+    return BMFindSubview(cellView, @"MMHeadImageView") != nil;
+}
+
+// 群聊里一组第一条带昵称标签
+static BOOL BMHasNameLabel(UIView *cellView) {
+    return BMFindSubview(cellView, @"MMCPLabel") != nil;
+}
+
+// 发送/接收：容器中心在 cell 中线哪边
+static BOOL BMIsSendContainer(UIView *container, UIView *cellView) {
+    return CGRectGetMidX(container.frame) > cellView.bounds.size.width / 2.0;
+}
+
+#pragma mark - 分组判断
+
+// 邻居 cell 的信息：是否时间分隔、是否同侧、是否有头像
+// 返回 NO 表示邻居不存在/识别不了（视为断开）
+static BOOL BMNeighborInfo(UITableView *table, NSIndexPath *indexPath,
+                           BOOL *outIsTime, BOOL *outIsSend, BOOL *outHasAvatar) {
+    *outIsTime = NO; *outIsSend = NO; *outHasAvatar = NO;
+    if (!table || !indexPath) return NO;
+    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath];
+    if (!cell) return NO; // 不可见（屏外），识别不了
+    for (UIView *sub in cell.contentView.subviews) {
+        NSString *name = NSStringFromClass([sub class]);
+        if (![name hasSuffix:@"CellView"]) continue;
+        if ([name isEqualToString:@"ChatTimeCellView"]) {
+            *outIsTime = YES;
+            return YES;
+        }
+        *outHasAvatar = BMHasAvatar(sub);
+        UIView *avatar = BMFindSubview(sub, @"MMHeadImageView");
+        if (avatar) {
+            *outIsSend = avatar.frame.origin.x > 100;
+            return YES;
+        }
+        UIView *container = BMBubbleContainer(sub);
+        if (container) {
+            *outIsSend = BMIsSendContainer(container, sub);
+            return YES;
+        }
+        return NO; // 识别不了的 cell 类型，视为断开
+    }
+    return NO;
+}
+
+static BMGroupPosition BMGroupPositionForCellView(UIView *cellView, BOOL isSend) {
+    // 向上找 UITableViewCell 和 UITableView
+    UITableViewCell *cell = nil;
+    UITableView *table = nil;
+    for (UIView *v = cellView.superview; v; v = v.superview) {
+        if (!cell && [v isKindOfClass:[UITableViewCell class]]) cell = (UITableViewCell *)v;
+        if ([v isKindOfClass:[UITableView class]]) { table = (UITableView *)v; break; }
+    }
+    if (!cell || !table) return BMGroupSingle;
+    NSIndexPath *indexPath = [table indexPathForCell:cell];
+    if (!indexPath) return BMGroupSingle;
+
+    BOOL hasAvatar = BMHasAvatar(cellView);
+
+    // 上一条同组？
+    BOOL prevSame = NO;
+    if (indexPath.row > 0 && !BMHasNameLabel(cellView)) {
+        BOOL isTime, nSend, nAvatar;
+        NSIndexPath *prev = [NSIndexPath indexPathForRow:indexPath.row - 1
+                                               inSection:indexPath.section];
+        if (BMNeighborInfo(table, prev, &isTime, &nSend, &nAvatar)) {
+            // 上一条有头像 = 它是上一组最后一 条，本条是新组开头
+            prevSame = !isTime && (nSend == isSend) && !nAvatar;
+        }
+    }
+
+    // 下一条同组？本条有头像 = 本组最后一 条（微信连发合并规则，探针实测）
+    BOOL nextSame = NO;
+    if (!hasAvatar) {
+        BOOL isTime, nSend, nAvatar;
+        NSIndexPath *next = [NSIndexPath indexPathForRow:indexPath.row + 1
+                                               inSection:indexPath.section];
+        if (BMNeighborInfo(table, next, &isTime, &nSend, &nAvatar)) {
+            nextSame = !isTime && (nSend == isSend);
+        } else {
+            // 下一条屏外看不见：无头像本身说明后面还有同组消息，先信任头像信号
+            nextSame = YES;
+        }
+    }
+
+    if (prevSame && nextSame)  return BMGroupMiddle;
+    if (prevSame)              return BMGroupLast;
+    if (nextSame)              return BMGroupFirst;
+    return BMGroupSingle;
+}
+
+#pragma mark - 圆角 mask（路径缓存）
+
+static NSMutableDictionary<NSString *, UIBezierPath *> *BMPathCache(void) {
+    static NSMutableDictionary *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    return cache;
+}
+
+static UIBezierPath *BMGroupedPath(CGSize size, BMGroupPosition pos, BOOL isSend) {
+    NSString *key = [NSString stringWithFormat:@"%.0fx%.0f-%ld-%d",
+                     size.width, size.height, (long)pos, isSend];
+    NSMutableDictionary *cache = BMPathCache();
+    UIBezierPath *cached = cache[key];
+    if (cached) return cached;
+
+    CGFloat big = MIN(kBMBigRadius, MIN(size.width, size.height) / 2.0);
+    CGFloat small = MIN(kBMSmallRadius, big);
+    CGFloat tl = big, tr = big, br = big, bl = big;
+    if (isSend) { // 头像在右
+        if (pos == BMGroupSingle || pos == BMGroupFirst || pos == BMGroupMiddle) br = small;
+        if (pos == BMGroupMiddle || pos == BMGroupLast) tr = small;
+    } else {      // 头像在左
+        if (pos == BMGroupSingle || pos == BMGroupFirst || pos == BMGroupMiddle) bl = small;
+        if (pos == BMGroupMiddle || pos == BMGroupLast) tl = small;
+    }
+    CGFloat w = size.width, h = size.height;
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(tl, 0)];
+    [path addLineToPoint:CGPointMake(w - tr, 0)];
+    [path addArcWithCenter:CGPointMake(w - tr, tr) radius:tr
+                startAngle:-M_PI_2 endAngle:0 clockwise:YES];
+    [path addLineToPoint:CGPointMake(w, h - br)];
+    [path addArcWithCenter:CGPointMake(w - br, h - br) radius:br
+                startAngle:0 endAngle:M_PI_2 clockwise:YES];
+    [path addLineToPoint:CGPointMake(bl, h)];
+    [path addArcWithCenter:CGPointMake(bl, h - bl) radius:bl
+                startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
+    [path addLineToPoint:CGPointMake(0, tl)];
+    [path addArcWithCenter:CGPointMake(tl, tl) radius:tl
+                startAngle:M_PI endAngle:M_PI * 1.5 clockwise:YES];
+    [path closePath];
+
+    if (cache.count > 200) [cache removeAllObjects]; // 防无限增长
+    cache[key] = path;
+    return path;
+}
+
+#pragma mark - 应用气泡样式（状态缓存，滑动不重复算）
+
+static char kBMStateKey;
+static char kBMScheduledKey;
+
+static void BMApplyToCellView(UIView *cellView) {
+    UIView *container = BMBubbleContainer(cellView);
+    if (!container) return;
+    BOOL isSend = BMIsSendContainer(container, cellView);
+    BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
+    CGSize size = container.bounds.size;
+    if (size.width < 1 || size.height < 1) return;
+
+    // 状态没变直接跳过（尺寸+位置+方向+颜色版本+深浅模式）
+    NSString *state = [NSString stringWithFormat:@"%.0fx%.0f-%ld-%d-%ld-%ld",
+                       size.width, size.height, (long)pos, isSend,
+                       (long)BMColorVersion,
+                       (long)container.traitCollection.userInterfaceStyle];
+    // 微信复用 cell 时可能把背景图重新显示/改回底色，状态命中也要核对这两项
+    BOOL bgImageVisible = NO;
+    for (UIView *inner in container.subviews) {
+        if (BMClassNameIs(inner, @"YYAsyncImageView") && !inner.hidden) bgImageVisible = YES;
+    }
+    if (!bgImageVisible &&
+        [objc_getAssociatedObject(container, &kBMStateKey) isEqualToString:state]) return;
+    objc_setAssociatedObject(container, &kBMStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    UIColor *bg = isSend ? BMSendColor() : BMRecvColor();
+    container.backgroundColor = bg;
+
+    // 隐藏原气泡背景图（含小尾巴），只藏容器直接子视图里的那张
+    for (UIView *inner in container.subviews) {
+        if (BMClassNameIs(inner, @"YYAsyncImageView")) inner.hidden = YES;
+    }
+
+    // mask 圆角（复用已有 mask layer）
+    CAShapeLayer *mask = nil;
+    if ([container.layer.mask isKindOfClass:[CAShapeLayer class]] &&
+        [container.layer.mask.name isEqualToString:@"BMGroupedMask"]) {
+        mask = (CAShapeLayer *)container.layer.mask;
+    } else {
+        mask = [CAShapeLayer layer];
+        mask.name = @"BMGroupedMask";
+        container.layer.mask = mask;
+    }
+    mask.frame = container.bounds;
+    mask.path = BMGroupedPath(size, pos, isSend).CGPath;
+
+    // 文字颜色
+    UIColor *textColor = BMTextColorForBackground(bg, container.traitCollection);
+    for (UIView *inner in container.subviews) {
+        if ([inner isKindOfClass:[UILabel class]]) {
+            ((UILabel *)inner).textColor = [textColor colorWithAlphaComponent:0.65];
+        } else if (BMClassNameIs(inner, @"RichTextView") &&
+                   [inner respondsToSelector:@selector(setTextColor:)]) {
+            // 【未验证】RichTextView 是否吃 textColor（富文本可能自带颜色），
+            // 不吃也无害，下一版按实测再调整
+            ((void (*)(id, SEL, UIColor *))objc_msgSend)(inner, @selector(setTextColor:), textColor);
         }
     }
 }
 
-#pragma mark - 探针：视图层级（hook UIViewController viewDidAppear，过滤聊天页）
-
-static void BMDescribeView(UIView *view, NSInteger depth, NSMutableString *out) {
-    if (depth > 6) return;
-    NSMutableString *indent = [NSMutableString string];
-    for (NSInteger i = 0; i < depth; i++) [indent appendString:@"  "];
-    [out appendFormat:@"%@%@ frame=%@\n", indent, NSStringFromClass([view class]),
-        NSStringFromCGRect(view.frame)];
-    for (UIView *sub in view.subviews) BMDescribeView(sub, depth + 1, out);
+// 邻居可能后于本 cell layout，合并一轮可见 cell 修正（每 runloop 至多一轮）
+static void BMScheduleVisiblePass(UIView *cellView) {
+    UITableView *table = nil;
+    for (UIView *v = cellView.superview; v; v = v.superview) {
+        if ([v isKindOfClass:[UITableView class]]) { table = (UITableView *)v; break; }
+    }
+    if (!table) return;
+    if (objc_getAssociatedObject(table, &kBMScheduledKey)) return;
+    objc_setAssociatedObject(table, &kBMScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UITableView *weakTable = table;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UITableView *t = weakTable;
+        if (!t) return;
+        objc_setAssociatedObject(t, &kBMScheduledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        Class textCls = BMTextCellClass;
+        if (!textCls) return;
+        for (UITableViewCell *cell in t.visibleCells) {
+            for (UIView *sub in cell.contentView.subviews) {
+                if ([sub isKindOfClass:textCls]) BMApplyToCellView(sub);
+            }
+        }
+    });
 }
 
-static IMP orig_viewDidAppear = NULL;
-static void BM_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
-    if (orig_viewDidAppear) ((void (*)(id, SEL, BOOL))orig_viewDidAppear)(self, _cmd, animated);
-    NSString *clsName = NSStringFromClass([self class]);
-    // 只记录名字像聊天页的 VC，避免日志爆炸
-    if ([clsName containsString:@"Msg"] || [clsName containsString:@"Chat"]) {
-        BMLog(@"[vc] viewDidAppear: %@", clsName);
-        NSMutableString *tree = [NSMutableString stringWithString:@"[tree]\n"];
-        BMDescribeView(self.view, 0, tree);
-        BMLog(@"%@", tree);
+#pragma mark - 改色设置（三指长按聊天页）
+
+@interface BMSettingsHelper : NSObject
++ (instancetype)shared;
+- (void)handleGesture:(UIGestureRecognizer *)gesture;
+@end
+
+@implementation BMSettingsHelper
++ (instancetype)shared {
+    static BMSettingsHelper *helper;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ helper = [BMSettingsHelper new]; });
+    return helper;
+}
+
+- (UIViewController *)topViewController {
+    UIWindow *window = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow) { window = w; break; }
+    }
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+- (NSArray<NSDictionary *> *)presets {
+    return @[
+        @{@"name": @"黑色",   @"color": [UIColor colorWithWhite:0.07 alpha:1]},
+        @{@"name": @"白色",   @"color": [UIColor colorWithWhite:0.96 alpha:1]},
+        @{@"name": @"微信绿", @"color": [UIColor colorWithRed:0.58 green:0.93 blue:0.41 alpha:1]},
+        @{@"name": @"蓝色",   @"color": [UIColor colorWithRed:0.20 green:0.55 blue:1.00 alpha:1]},
+        @{@"name": @"粉色",   @"color": [UIColor colorWithRed:1.00 green:0.60 blue:0.75 alpha:1]},
+        @{@"name": @"灰色",   @"color": [UIColor colorWithWhite:0.55 alpha:1]},
+    ];
+}
+
+- (void)refreshVisibleBubbles {
+    BMColorVersion++;
+    Class textCls = BMTextCellClass;
+    if (!textCls) return;
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        [self refreshInView:window textClass:textCls depth:0];
     }
 }
 
-#pragma mark - 入口
+- (void)refreshInView:(UIView *)view textClass:(Class)textCls depth:(NSInteger)depth {
+    if (depth > 8) return;
+    if ([view isKindOfClass:textCls]) BMApplyToCellView(view);
+    for (UIView *sub in view.subviews) {
+        [self refreshInView:sub textClass:textCls depth:depth + 1];
+    }
+}
+
+- (void)pickColorForKey:(NSString *)key title:(NSString *)title
+                   then:(void (^)(void))then {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSDictionary *preset in [self presets]) {
+        [alert addAction:[UIAlertAction actionWithTitle:preset[@"name"]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            BMSetCustomColor(key, preset[@"color"]);
+            if (then) then();
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        BMSetCustomColor(key, nil);
+        if (then) then();
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    // iPad 适配，避免崩
+    alert.popoverPresentationController.sourceView = [self topViewController].view;
+    [[self topViewController] presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)handleGesture:(UIGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    __weak typeof(self) weakSelf = self;
+    [self pickColorForKey:@"BM_sendColor" title:@"发送气泡颜色" then:^{
+        [weakSelf pickColorForKey:@"BM_recvColor" title:@"接收气泡颜色" then:^{
+            [weakSelf refreshVisibleBubbles];
+        }];
+    }];
+}
+@end
+
+#pragma mark - Hook
+
+static IMP orig_layoutSubviews = NULL;
+static void BM_layoutSubviews(UIView *self, SEL _cmd) {
+    if (orig_layoutSubviews) {
+        ((void (*)(id, SEL))orig_layoutSubviews)(self, _cmd);
+    }
+    // 只处理文本气泡；hook 点若落在父类实现上，其他 cell 类型直接放行
+    if (BMTextCellClass && [self isKindOfClass:BMTextCellClass]) {
+        BMApplyToCellView(self);
+        BMScheduleVisiblePass(self);
+    }
+}
+
+static IMP orig_viewDidLoad = NULL;
+static char kBMGestureKey;
+static void BM_viewDidLoad(UIViewController *self, SEL _cmd) {
+    if (orig_viewDidLoad) {
+        ((void (*)(id, SEL))orig_viewDidLoad)(self, _cmd);
+    }
+    if (objc_getAssociatedObject(self, &kBMGestureKey)) return;
+    objc_setAssociatedObject(self, &kBMGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UILongPressGestureRecognizer *gesture =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:[BMSettingsHelper shared]
+                                                      action:@selector(handleGesture:)];
+    gesture.numberOfTouchesRequired = 3;
+    gesture.minimumPressDuration = 0.8;
+    [self.view addGestureRecognizer:gesture];
+}
 
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMergeProbe loaded ===");
-        BMProbeClasses();
-        // hook viewDidAppear（系统类，确定存在）
-        Method m = class_getInstanceMethod([UIViewController class], @selector(viewDidAppear:));
-        if (m) {
-            orig_viewDidAppear = method_getImplementation(m);
-            method_setImplementation(m, (IMP)BM_viewDidAppear);
-            BMLog(@"[hook] UIViewController viewDidAppear: OK");
-        } else {
-            BMLog(@"[hook] viewDidAppear: method NOT FOUND");
+        // 气泡 layout hook：挂 TextMessageCellView 的 layoutSubviews
+        // （若它未重写，方法在父类上，函数内已按类过滤）
+        BMTextCellClass = NSClassFromString(@"TextMessageCellView");
+        if (BMTextCellClass) {
+            Method m = class_getInstanceMethod(BMTextCellClass, @selector(layoutSubviews));
+            Method base = class_getInstanceMethod([UIView class], @selector(layoutSubviews));
+            // 若 layoutSubviews 只是 UIView 的实现，绝不 hook（会波及所有视图）
+            if (m && base && method_getImplementation(m) != method_getImplementation(base)) {
+                orig_layoutSubviews = method_getImplementation(m);
+                method_setImplementation(m, (IMP)BM_layoutSubviews);
+            }
         }
-        BMLog(@"=== probe ready, open a chat ===");
+        // 设置手势 hook：聊天页 viewDidLoad
+        Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
+        if (chatCls) {
+            Method m = class_getInstanceMethod(chatCls, @selector(viewDidLoad));
+            Method base = class_getInstanceMethod([UIViewController class], @selector(viewDidLoad));
+            // 若 viewDidLoad 只是 UIViewController 的实现，绝不 hook（会波及所有页面）
+            if (m && base && method_getImplementation(m) != method_getImplementation(base)) {
+                orig_viewDidLoad = method_getImplementation(m);
+                method_setImplementation(m, (IMP)BM_viewDidLoad);
+            }
+        }
+        // 类不存在就什么都不做，绝不崩
     });
 }
