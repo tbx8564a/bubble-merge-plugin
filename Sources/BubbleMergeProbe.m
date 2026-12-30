@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v0.7
+// 消息合并分组圆角气泡插件 — 正式版 v0.9
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -12,7 +12,7 @@
 // 本版做法：
 //   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
 //   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
-//     （大 16pt / 小 5pt，更接近 Muse 的方圆角），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
+//     （大 18pt / 小 6pt），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
 //   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
 //     一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选预设色或色盘自定义
@@ -39,6 +39,7 @@
 
 static const CGFloat kBMBigRadius   = 18.0;
 static const CGFloat kBMSmallRadius = 6.0;
+static const CGFloat kBMGroupGapReduce = 6.0; // v0.9 连发组内间距缩小量
 
 static Class BMTextCellClass = Nil;
 
@@ -299,6 +300,14 @@ static void BMApplyToCellView(UIView *cellView) {
     BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
     CGSize size = container.bounds.size;
     if (size.width < 1 || size.height < 1) return;
+    // v0.9 连发合并感：组内非第一条气泡上移，缩小与上一条间距（Muse 约 3pt）。
+    // 用 transform 而非改 frame：幂等，重复 layout 不会累积漂移。
+    CGAffineTransform want = (pos == BMGroupMiddle || pos == BMGroupLast)
+        ? CGAffineTransformMakeTranslation(0, -kBMGroupGapReduce)
+        : CGAffineTransformIdentity;
+    if (container.transform.tx != want.tx || container.transform.ty != want.ty) { // 手动比较，避开 CoreGraphics 链接问题（v0.4 教训）
+        container.transform = want;
+    }
     UIColor *bg = BMColorFor(isSend, container.traitCollection);
     UIColor *resolvedBg = [bg resolvedColorWithTraitCollection:container.traitCollection];
 
@@ -628,6 +637,46 @@ static void BMScheduleVisiblePass(UIView *cellView) {
 
 #pragma mark - Hook
 
+
+#pragma mark - v0.9 行高缩小（连发组内非组首减 6pt）
+
+// 判断某行是否为文本消息且非组首（与上一条同组）：复用邻居/头像逻辑。
+// cell 不可见/识别不了/拿不准一律返回 NO（不减行高，宁可不合并也不错位）。
+// 只用 cellForRowAtIndexPath 取已可见 cell，不创建 cell，避免在 heightForRow 里递归。
+static BOOL BMRowIsNonGroupHead(UITableView *table, NSIndexPath *indexPath) {
+    if (!table || !indexPath || indexPath.row <= 0) return NO;
+    if (!BMTextCellClass) return NO;
+    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath];
+    if (!cell) return NO;
+    UIView *cellView = nil;
+    for (UIView *sub in cell.contentView.subviews) {
+        if ([sub isKindOfClass:BMTextCellClass]) { cellView = sub; break; }
+    }
+    if (!cellView) return NO;                 // 非文本消息不动
+    if (BMHasNameLabel(cellView)) return NO;  // 群聊昵称行 = 组首
+    UIView *container = BMBubbleContainer(cellView);
+    if (!container) return NO;
+    BOOL isSend = BMIsSendContainer(container, cellView);
+    BOOL isTime, nSend, nAvatar;
+    NSIndexPath *prev = [NSIndexPath indexPathForRow:indexPath.row - 1
+                                           inSection:indexPath.section];
+    if (!BMNeighborInfo(table, prev, &isTime, &nSend, &nAvatar)) return NO;
+    // 上一条同侧、非时间分隔、且无头像（有头像=上一组最后一条）=> 本条非组首
+    return !isTime && (nSend == isSend) && !nAvatar;
+}
+
+static CGFloat (*orig_heightForRow)(id, SEL, UITableView *, NSIndexPath *) = NULL;
+static BOOL BMInHeightForRow = NO;
+static CGFloat BM_heightForRow(id self, SEL _cmd, UITableView *table, NSIndexPath *indexPath) {
+    CGFloat h = orig_heightForRow(self, _cmd, table, indexPath);
+    if (BMInHeightForRow) return h; // 防重入
+    BMInHeightForRow = YES;
+    BOOL reduce = BMRowIsNonGroupHead(table, indexPath);
+    BMInHeightForRow = NO;
+    if (reduce && h > kBMGroupGapReduce + 20) h -= kBMGroupGapReduce;
+    return h;
+}
+
 static IMP orig_layoutSubviews = NULL;
 static void BM_layoutSubviews(UIView *self, SEL _cmd) {
     if (orig_layoutSubviews) {
@@ -743,7 +792,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v0.7 loaded ===");
+        BMLog(@"=== BubbleMerge v0.9 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
@@ -761,6 +810,24 @@ static void BMInit(void) {
                                        (IMP)BM_viewDidAppear, &orig_viewDidAppear);
         BMLog([NSString stringWithFormat:@"viewDidAppear hook: %@",
                loadOK ? @"OK" : @"FAILED"]);
+        // v0.9 行高 hook：BaseMsgContentViewController 的 heightForRow。
+        // 拿不到类/原实现就不 hook 并记日志（只剩气泡上移，仍有效果）。
+        Class msgCls = NSClassFromString(@"BaseMsgContentViewController");
+        SEL heightSel = @selector(tableView:heightForRowAtIndexPath:);
+        IMP origHeight = NULL;
+        BOOL heightOK = NO;
+        if (msgCls && class_getInstanceMethod(msgCls, heightSel)) {
+            heightOK = BMSwizzleOnClass(msgCls, heightSel,
+                                        (IMP)BM_heightForRow, &origHeight);
+            if (heightOK && origHeight) {
+                orig_heightForRow = (CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))origHeight;
+            } else {
+                heightOK = NO;
+            }
+        }
+        BMLog([NSString stringWithFormat:@"heightForRow hook: %@ (class=%@)",
+               heightOK ? @"OK" : @"FAILED/SKIPPED",
+               msgCls ? NSStringFromClass(msgCls) : @"NOT FOUND"]);
         // 类不存在就什么都不做，绝不崩
     });
 }
