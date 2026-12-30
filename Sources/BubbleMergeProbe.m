@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v1.2
+// 消息合并分组圆角气泡插件 — 候选版 v1.3（未编译，等 Tian 确认描边图）
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -12,8 +12,8 @@
 // 本版做法：
 //   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
 //   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
-//     （大 22pt / 小 8pt，背景层与 mask 纵向各扩展 5pt 共加高 10pt，
-//     接近 Muse 气泡高度与内边距；文字/时间原位不动），
+//     （大 20.5pt / 小 4.5pt，2026-12-30 按 Tian 的 Muse 截图逐像素拟合；
+//     不再纵向扩展，扩展 5pt 会让连发气泡互相重叠；文字/时间原位不动），
 //     不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
 //   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
@@ -39,9 +39,9 @@
 
 #pragma mark - 常量
 
-static const CGFloat kBMBigRadius   = 22.0;
-static const CGFloat kBMSmallRadius = 8.0;
-static const CGFloat kBMExpandY     = 5.0; // 背景上下各扩展，气泡共加高 10pt
+static const CGFloat kBMBigRadius   = 20.5; // 截图拟合 61.5px@3x
+static const CGFloat kBMSmallRadius = 4.5;  // 截图拟合 13.5px@3x
+static const CGFloat kBMExpandY     = 0.0; // 不扩展：连发组内间距约 4pt，扩展必重叠
 
 static Class BMTextCellClass = Nil;
 
@@ -259,11 +259,18 @@ static UIBezierPath *BMGroupedPath(CGSize size, BMGroupPosition pos, BOOL isSend
     CGFloat big = MIN(kBMBigRadius, MIN(size.width, size.height) / 2.0);
     CGFloat small = MIN(kBMSmallRadius, big);
     CGFloat tl = big, tr = big, br = big, bl = big;
-    // Muse 逐图核对：单条/连发第一条四角全大；
-    // 第二条起（middle/last）只有靠头像的上边角小，下边角永远大。
-    if (pos == BMGroupMiddle || pos == BMGroupLast) {
-        if (isSend) tr = small; // 头像在右
-        else        tl = small; // 头像在左
+    // Muse 截图逐像素拟合（2026-12-30，Tian 的 1-4 条对照图）：
+    // 靠头像一侧、与同组邻居相接的角是小角，其余全是大角。
+    // 单条四角全大；第一条靠头像下边角小；中间条靠头像上下都小；
+    // 最后一条靠头像上边角小。非头像侧永远大。
+    BOOL avatarTopSmall    = (pos == BMGroupMiddle || pos == BMGroupLast);
+    BOOL avatarBottomSmall = (pos == BMGroupFirst  || pos == BMGroupMiddle);
+    if (isSend) { // 头像在右
+        if (avatarTopSmall)    tr = small;
+        if (avatarBottomSmall) br = small;
+    } else {      // 头像在左
+        if (avatarTopSmall)    tl = small;
+        if (avatarBottomSmall) bl = small;
     }
     CGFloat w = size.width, h = size.height;
     UIBezierPath *path = [UIBezierPath bezierPath];
