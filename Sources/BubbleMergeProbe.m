@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v1.0
+// 消息合并分组圆角气泡插件 — 正式版 v1.1
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -15,9 +15,9 @@
 //     （大 18pt / 小 6pt），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
 //   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
-//     一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选预设色或色盘自定义
-//     （UIColorPickerViewController，选色实时保存刷新），
-//     四项独立存 NSUserDefaults，当前模式立即刷新。
+//     自绘调色页：发送/接收 + 亮/深四项一页切换，Hex/色板/色相条/RGBA
+//     滑杆/预设色/底部3条连发气泡预览，确认才保存、取消不保存，
+//     四项独立存 NSUserDefaults，保存后立即刷新。
 //
 // 轻量化（硬要求：不发热）：
 //   - 无轮询、无定时器；只在 cell layoutSubviews 时处理。
@@ -413,21 +413,626 @@ static void BMScheduleVisiblePass(UIView *cellView) {
     });
 }
 
-#pragma mark - 改色设置（「我/设置」页顶部按钮行）
+#pragma mark - 改色设置（自绘调色页）
 
-@interface BMSettingsHelper : NSObject <UIColorPickerViewControllerDelegate>
-@property (nonatomic, copy) NSString *pickerKey;      // 色盘正在改的 key
-@property (nonatomic, copy) void (^pickerThen)(void); // 色盘改色后刷新回调
-@property (nonatomic) NSTimeInterval lastPickerRefresh;
-@property (nonatomic) BOOL pickerRefreshPending;
+@class BMColorPickerVC;
+
+@interface BMSettingsHelper : NSObject
 + (instancetype)shared;
 - (void)showSettingsMenu;
 - (void)settingsButtonTapped:(id)sender;
-- (void)pickColorForKey:(NSString *)key
-                  title:(NSString *)title
-                   then:(void (^)(void))then;
 - (void)refreshVisibleBubbles;
 - (UIViewController *)topViewController;
+@end
+
+// 饱和度/明度色板：底色=当前色相，横向白->透明，纵向透明->黑；拖动/点按选色
+@interface BMSVBoardView : UIView
+@property (nonatomic) CGFloat hue, saturation, brightness;
+@property (nonatomic, copy) void (^onChange)(void);
+- (void)refresh;
+@end
+
+@implementation BMSVBoardView {
+    CAGradientLayer *_hueLayer, *_whiteLayer, *_blackLayer;
+    UIView *_thumb;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.layer.cornerRadius = 6;
+        self.layer.masksToBounds = YES;
+        _hueLayer = [CAGradientLayer layer];
+        _whiteLayer = [CAGradientLayer layer];
+        _whiteLayer.startPoint = CGPointMake(0, 0.5);
+        _whiteLayer.endPoint = CGPointMake(1, 0.5);
+        _whiteLayer.colors = @[(id)[UIColor whiteColor].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+        _blackLayer = [CAGradientLayer layer];
+        _blackLayer.startPoint = CGPointMake(0.5, 0);
+        _blackLayer.endPoint = CGPointMake(0.5, 1);
+        _blackLayer.colors = @[(id)[UIColor colorWithWhite:0 alpha:0].CGColor,
+                               (id)[UIColor blackColor].CGColor];
+        [self.layer addSublayer:_hueLayer];
+        [self.layer addSublayer:_whiteLayer];
+        [self.layer addSublayer:_blackLayer];
+        _thumb = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 26, 26)];
+        _thumb.layer.cornerRadius = 13;
+        _thumb.layer.borderWidth = 2.5;
+        _thumb.layer.borderColor = [UIColor whiteColor].CGColor;
+        _thumb.layer.shadowColor = [UIColor blackColor].CGColor;
+        _thumb.layer.shadowOpacity = 0.35;
+        _thumb.layer.shadowRadius = 3;
+        _thumb.userInteractionEnabled = NO;
+        [self addSubview:_thumb];
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleTouch:)]];
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleTouch:)]];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _hueLayer.frame = _whiteLayer.frame = _blackLayer.frame = self.bounds;
+    [self refresh];
+}
+- (void)refresh {
+    UIColor *pure = [UIColor colorWithHue:self.hue saturation:1 brightness:1 alpha:1];
+    _hueLayer.colors = @[(id)pure.CGColor, (id)pure.CGColor];
+    _thumb.center = CGPointMake(self.saturation * self.bounds.size.width,
+                                (1 - self.brightness) * self.bounds.size.height);
+    _thumb.backgroundColor = [UIColor colorWithHue:self.hue
+                                        saturation:self.saturation
+                                        brightness:self.brightness alpha:1];
+}
+- (void)handleTouch:(UIGestureRecognizer *)gr {
+    CGPoint p = [gr locationInView:self];
+    CGFloat w = MAX(self.bounds.size.width, 1), h = MAX(self.bounds.size.height, 1);
+    self.saturation = MIN(MAX(p.x / w, 0), 1);
+    self.brightness = MIN(MAX(1 - p.y / h, 0), 1);
+    [self refresh];
+    if (self.onChange) self.onChange();
+}
+@end
+
+// 色相条：竖向彩虹渐变，拖动/点按选色相
+@interface BMHueStripView : UIView
+@property (nonatomic) CGFloat hue;
+@property (nonatomic, copy) void (^onChange)(void);
+- (void)refresh;
+@end
+
+@implementation BMHueStripView {
+    CAGradientLayer *_rainbow;
+    UIView *_thumb;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.layer.cornerRadius = 6;
+        self.layer.masksToBounds = YES;
+        _rainbow = [CAGradientLayer layer];
+        _rainbow.startPoint = CGPointMake(0.5, 0);
+        _rainbow.endPoint = CGPointMake(0.5, 1);
+        NSMutableArray *colors = [NSMutableArray array];
+        for (NSInteger i = 0; i <= 6; i++) {
+            [colors addObject:(id)[UIColor colorWithHue:i / 6.0
+                                             saturation:1 brightness:1 alpha:1].CGColor];
+        }
+        _rainbow.colors = colors;
+        [self.layer addSublayer:_rainbow];
+        _thumb = [[UIView alloc] init];
+        _thumb.layer.borderWidth = 2.5;
+        _thumb.layer.borderColor = [UIColor whiteColor].CGColor;
+        _thumb.layer.cornerRadius = 5;
+        _thumb.layer.shadowColor = [UIColor blackColor].CGColor;
+        _thumb.layer.shadowOpacity = 0.35;
+        _thumb.layer.shadowRadius = 3;
+        _thumb.userInteractionEnabled = NO;
+        [self addSubview:_thumb];
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleTouch:)]];
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleTouch:)]];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _rainbow.frame = self.bounds;
+    [self refresh];
+}
+- (void)refresh {
+    CGFloat h = self.bounds.size.height;
+    _thumb.frame = CGRectMake(-2, self.hue * h - 7, self.bounds.size.width + 4, 14);
+}
+- (void)handleTouch:(UIGestureRecognizer *)gr {
+    CGFloat h = MAX(self.bounds.size.height, 1);
+    self.hue = MIN(MAX([gr locationInView:self].y / h, 0), 0.999);
+    [self refresh];
+    if (self.onChange) self.onChange();
+}
+@end
+
+// 调色页：发送/接收 + 亮/深四项一页切换，草稿确认才保存、取消不保存
+@interface BMColorPickerVC : UIViewController <UITextFieldDelegate>
+@end
+
+@implementation BMColorPickerVC {
+    BOOL _isSend, _isDark;
+    NSMutableDictionary<NSString *, UIColor *> *_draft; // 四项草稿
+    CGFloat _hue, _sat, _bri, _alpha;
+    UILabel *_titleLabel;
+    UISegmentedControl *_sideSeg, *_modeSeg;
+    UITextField *_hexField;
+    UIView *_dot;
+    BMSVBoardView *_board;
+    BMHueStripView *_strip;
+    UISlider *_sliders[4];
+    UITextField *_valueFields[4];
+    UIView *_previewBox;
+    NSMutableArray<UIView *> *_previewBubbles;
+    NSMutableArray<UILabel *> *_previewLabels;
+    NSMutableArray<CAShapeLayer *> *_previewLayers;
+}
+
+- (UIColor *)draftColor {
+    NSString *key = BMColorKey(_isSend, _isDark);
+    return _draft[key] ?: BMCustomColor(key) ?: BMDefaultColor(_isSend, _isDark);
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    _draft = [NSMutableDictionary dictionary];
+    _previewBubbles = [NSMutableArray array];
+    _previewLabels = [NSMutableArray array];
+    _previewLayers = [NSMutableArray array];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UIView *content = [[UIView alloc] init];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:content];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+    ]];
+
+    // 顶部：取消 / 标题 / 确认
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:16];
+    [cancel addTarget:self action:@selector(cancelTapped)
+     forControlEvents:UIControlEventTouchUpInside];
+    UIButton *confirm = [UIButton buttonWithType:UIButtonTypeSystem];
+    [confirm setTitle:@"确认" forState:UIControlStateNormal];
+    confirm.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [confirm setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    confirm.backgroundColor = [UIColor systemBlueColor];
+    confirm.layer.cornerRadius = 18;
+    [confirm addTarget:self action:@selector(confirmTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    _titleLabel.textAlignment = NSTextAlignmentCenter;
+    for (UIView *v in @[cancel, confirm, _titleLabel]) {
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:v];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [cancel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [cancel.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
+        [cancel.widthAnchor constraintEqualToConstant:64],
+        [cancel.heightAnchor constraintEqualToConstant:36],
+        [confirm.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [confirm.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
+        [confirm.widthAnchor constraintEqualToConstant:72],
+        [confirm.heightAnchor constraintEqualToConstant:36],
+        [_titleLabel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [_titleLabel.centerYAnchor constraintEqualToAnchor:confirm.centerYAnchor],
+    ]];
+
+    // 发送/接收 + 亮色/深色 分段
+    _sideSeg = [[UISegmentedControl alloc] initWithItems:@[@"我发送", @"对方发送"]];
+    _modeSeg = [[UISegmentedControl alloc] initWithItems:@[@"亮色模式", @"深色模式"]];
+    _sideSeg.selectedSegmentIndex = 0;
+    _modeSeg.selectedSegmentIndex =
+        self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark ? 1 : 0;
+    _isSend = YES;
+    _isDark = _modeSeg.selectedSegmentIndex == 1;
+    for (UISegmentedControl *seg in @[_sideSeg, _modeSeg]) {
+        seg.translatesAutoresizingMaskIntoConstraints = NO;
+        [seg addTarget:self action:@selector(segmentChanged)
+      forControlEvents:UIControlEventValueChanged];
+        [content addSubview:seg];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [_sideSeg.topAnchor constraintEqualToAnchor:confirm.bottomAnchor constant:14],
+        [_sideSeg.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_sideSeg.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_sideSeg.heightAnchor constraintEqualToConstant:36],
+        [_modeSeg.topAnchor constraintEqualToAnchor:_sideSeg.bottomAnchor constant:10],
+        [_modeSeg.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_modeSeg.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_modeSeg.heightAnchor constraintEqualToConstant:36],
+    ]];
+
+    // Hex + 当前色圆点
+    UILabel *hexLabel = [[UILabel alloc] init];
+    hexLabel.text = @"Hex";
+    hexLabel.font = [UIFont systemFontOfSize:16];
+    _hexField = [[UITextField alloc] init];
+    _hexField.borderStyle = UITextBorderStyleRoundedRect;
+    _hexField.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightRegular];
+    _hexField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    _hexField.returnKeyType = UIReturnKeyDone;
+    _hexField.delegate = self;
+    _dot = [[UIView alloc] init];
+    _dot.layer.cornerRadius = 22;
+    _dot.layer.borderWidth = 1;
+    _dot.layer.borderColor = [UIColor separatorColor].CGColor;
+    for (UIView *v in @[hexLabel, _hexField, _dot]) {
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:v];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [hexLabel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [hexLabel.centerYAnchor constraintEqualToAnchor:_hexField.centerYAnchor],
+        [_hexField.topAnchor constraintEqualToAnchor:_modeSeg.bottomAnchor constant:14],
+        [_hexField.leadingAnchor constraintEqualToAnchor:hexLabel.trailingAnchor constant:12],
+        [_hexField.heightAnchor constraintEqualToConstant:44],
+        [_dot.leadingAnchor constraintEqualToAnchor:_hexField.trailingAnchor constant:14],
+        [_dot.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_dot.centerYAnchor constraintEqualToAnchor:_hexField.centerYAnchor],
+        [_dot.widthAnchor constraintEqualToConstant:44],
+        [_dot.heightAnchor constraintEqualToConstant:44],
+    ]];
+
+    // 色板 + 色相条
+    _board = [[BMSVBoardView alloc] init];
+    _strip = [[BMHueStripView alloc] init];
+    __weak typeof(self) weakSelf = self;
+    _board.onChange = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_sat = s->_board.saturation;
+        s->_bri = s->_board.brightness;
+        [s applyCurrentColor];
+    };
+    _strip.onChange = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_hue = s->_strip.hue;
+        s->_board.hue = s->_hue;
+        [s->_board refresh];
+        [s applyCurrentColor];
+    };
+    for (UIView *v in @[_board, _strip]) {
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:v];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [_board.topAnchor constraintEqualToAnchor:_hexField.bottomAnchor constant:14],
+        [_board.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_board.heightAnchor constraintEqualToConstant:230],
+        [_strip.topAnchor constraintEqualToAnchor:_board.topAnchor],
+        [_strip.bottomAnchor constraintEqualToAnchor:_board.bottomAnchor],
+        [_strip.leadingAnchor constraintEqualToAnchor:_board.trailingAnchor constant:12],
+        [_strip.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_strip.widthAnchor constraintEqualToConstant:34],
+    ]];
+
+    // R G B A 滑杆 + 数值框
+    NSArray *names = @[@"R", @"G", @"B", @"A"];
+    NSArray *tints = @[[UIColor systemRedColor], [UIColor systemGreenColor],
+                       [UIColor systemBlueColor], [UIColor systemGrayColor]];
+    UIView *anchor = _board;
+    for (NSInteger i = 0; i < 4; i++) {
+        UILabel *name = [[UILabel alloc] init];
+        name.text = names[i];
+        name.font = [UIFont systemFontOfSize:16];
+        UISlider *slider = [[UISlider alloc] init];
+        slider.minimumValue = 0;
+        slider.maximumValue = (i == 3) ? 100 : 255;
+        slider.tintColor = tints[i];
+        slider.tag = i;
+        [slider addTarget:self action:@selector(sliderChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        UITextField *value = [[UITextField alloc] init];
+        value.borderStyle = UITextBorderStyleRoundedRect;
+        value.keyboardType = UIKeyboardTypeNumberPad;
+        value.textAlignment = NSTextAlignmentCenter;
+        value.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
+        value.tag = i;
+        value.delegate = self;
+        _sliders[i] = slider;
+        _valueFields[i] = value;
+        for (UIView *v in @[name, slider, value]) {
+            v.translatesAutoresizingMaskIntoConstraints = NO;
+            [content addSubview:v];
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [name.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+            [name.centerYAnchor constraintEqualToAnchor:slider.centerYAnchor],
+            [name.widthAnchor constraintEqualToConstant:20],
+            [slider.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:(i == 0 ? 16 : 6)],
+            [slider.leadingAnchor constraintEqualToAnchor:name.trailingAnchor constant:10],
+            [slider.heightAnchor constraintEqualToConstant:36],
+            [value.leadingAnchor constraintEqualToAnchor:slider.trailingAnchor constant:12],
+            [value.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+            [value.centerYAnchor constraintEqualToAnchor:slider.centerYAnchor],
+            [value.widthAnchor constraintEqualToConstant:62],
+            [value.heightAnchor constraintEqualToConstant:36],
+        ]];
+        anchor = slider;
+    }
+
+    // 预设色圆点 + 恢复默认
+    NSArray *presets = @[
+        [UIColor colorWithWhite:0.07 alpha:1],
+        [UIColor colorWithWhite:0.96 alpha:1],
+        [UIColor colorWithRed:0.58 green:0.93 blue:0.41 alpha:1],
+        [UIColor colorWithRed:0.17 green:0.50 blue:1.00 alpha:1],
+        [UIColor colorWithRed:1.00 green:0.56 blue:0.67 alpha:1],
+        [UIColor colorWithWhite:0.50 alpha:1],
+        [UIColor colorWithRed:1.00 green:0.62 blue:0.04 alpha:1],
+        [UIColor colorWithRed:0.69 green:0.32 blue:0.87 alpha:1],
+    ];
+    UIStackView *presetRow = [[UIStackView alloc] init];
+    presetRow.axis = UILayoutConstraintAxisHorizontal;
+    presetRow.distribution = UIStackViewDistributionEqualSpacing;
+    presetRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:presetRow];
+    for (UIColor *color in presets) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.backgroundColor = color;
+        b.layer.cornerRadius = 19;
+        b.layer.borderWidth = 1;
+        b.layer.borderColor = [UIColor separatorColor].CGColor;
+        objc_setAssociatedObject(b, "bmPresetColor", color,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [b addTarget:self action:@selector(presetTapped:)
+    forControlEvents:UIControlEventTouchUpInside];
+        [b.widthAnchor constraintEqualToConstant:38].active = YES;
+        [b.heightAnchor constraintEqualToConstant:38].active = YES;
+        [presetRow addArrangedSubview:b];
+    }
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    [reset setTitle:@"恢复默认" forState:UIControlStateNormal];
+    reset.titleLabel.font = [UIFont systemFontOfSize:14];
+    [reset addTarget:self action:@selector(resetTapped)
+    forControlEvents:UIControlEventTouchUpInside];
+    reset.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:reset];
+    [NSLayoutConstraint activateConstraints:@[
+        [presetRow.topAnchor constraintEqualToAnchor:anchor.bottomAnchor constant:14],
+        [presetRow.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [presetRow.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [presetRow.heightAnchor constraintEqualToConstant:38],
+        [reset.topAnchor constraintEqualToAnchor:presetRow.bottomAnchor constant:6],
+        [reset.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+    ]];
+
+    // 底部气泡预览：3 条连发（第一条四角全大、后两条靠头像上角小）
+    _previewBox = [[UIView alloc] init];
+    _previewBox.layer.cornerRadius = 14;
+    _previewBox.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:_previewBox];
+    NSArray *texts = @[@"气泡预览第一条", @"连发第二条", @"连发第三条"];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIView *bubble = [[UIView alloc] init];
+        CAShapeLayer *layer = [CAShapeLayer layer];
+        [bubble.layer addSublayer:layer];
+        UILabel *label = [[UILabel alloc] init];
+        label.text = texts[i];
+        label.font = [UIFont systemFontOfSize:16];
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        [bubble addSubview:label];
+        // 预览气泡手动 frame 布局（layoutPreview），不用自动布局约束
+        [_previewBox addSubview:bubble];
+        [_previewBubbles addObject:bubble];
+        [_previewLabels addObject:label];
+        [_previewLayers addObject:layer];
+        [NSLayoutConstraint activateConstraints:@[
+            [label.leadingAnchor constraintEqualToAnchor:bubble.leadingAnchor constant:14],
+            [label.trailingAnchor constraintEqualToAnchor:bubble.trailingAnchor constant:-14],
+            [label.topAnchor constraintEqualToAnchor:bubble.topAnchor constant:9],
+            [label.bottomAnchor constraintEqualToAnchor:bubble.bottomAnchor constant:-9],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [_previewBox.topAnchor constraintEqualToAnchor:reset.bottomAnchor constant:8],
+        [_previewBox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_previewBox.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_previewBox.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
+        [_previewBox.heightAnchor constraintEqualToConstant:168],
+    ]];
+    [self loadCurrentItem];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutPreview];
+}
+
+- (void)layoutPreview {
+    if (!_previewBox) return;
+    CGFloat boxW = _previewBox.bounds.size.width;
+    CGFloat y = 14;
+    BMGroupPosition positions[3] = {BMGroupFirst, BMGroupMiddle, BMGroupLast};
+    UIColor *color = [self currentColor];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIView *bubble = _previewBubbles[i];
+        UILabel *label = _previewLabels[i];
+        CGSize textSize = [label sizeThatFits:CGSizeMake(boxW - 80, 100)];
+        CGFloat w = textSize.width + 28, h = textSize.height + 18;
+        CGFloat x = _isSend ? (boxW - 14 - w) : 14;
+        bubble.frame = CGRectMake(x, y, w, h);
+        CAShapeLayer *layer = _previewLayers[i];
+        layer.frame = bubble.bounds;
+        layer.path = BMGroupedPath(CGSizeMake(w, h), positions[i], _isSend).CGPath;
+        layer.fillColor = color.CGColor;
+        label.textColor = BMTextColorForBackground(color, self.traitCollection);
+        y += h + 6;
+    }
+    _previewBox.backgroundColor = _isDark
+        ? [UIColor colorWithWhite:0.10 alpha:1]
+        : [UIColor colorWithWhite:0.93 alpha:1];
+}
+
+- (UIColor *)currentColor {
+    return [UIColor colorWithHue:_hue saturation:_sat brightness:_bri alpha:_alpha];
+}
+
+// 把当前 HSB/alpha 写回草稿并刷新全部控件（滑杆/数值/Hex/圆点/预览）
+- (void)applyCurrentColor {
+    UIColor *color = [self currentColor];
+    _draft[BMColorKey(_isSend, _isDark)] = color;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    [color getRed:&r green:&g blue:&b alpha:&a];
+    NSInteger values[4] = {lround(r * 255), lround(g * 255), lround(b * 255), lround(a * 100)};
+    for (NSInteger i = 0; i < 4; i++) {
+        _sliders[i].value = values[i];
+        if (!_valueFields[i].isFirstResponder) {
+            _valueFields[i].text = [NSString stringWithFormat:@"%ld", (long)values[i]];
+        }
+    }
+    if (!_hexField.isFirstResponder) {
+        _hexField.text = [NSString stringWithFormat:@"#%02lX%02lX%02lX",
+                          (long)values[0], (long)values[1], (long)values[2]];
+    }
+    _dot.backgroundColor = color;
+    [self layoutPreview];
+}
+
+// 切换发送/接收或亮/深：载入该项草稿（或已存/默认）到控件
+- (void)loadCurrentItem {
+    _titleLabel.text = [NSString stringWithFormat:@"%@%@气泡颜色",
+                        _isDark ? @"夜晚" : @"白天", _isSend ? @"发送" : @"接收"];
+    UIColor *color = [self draftColor];
+    CGFloat h = 0, s = 0, v = 0, a = 1;
+    if (![color getHue:&h saturation:&s brightness:&v alpha:&a]) {
+        CGFloat w = 0;
+        [color getWhite:&w alpha:&a];
+        h = 0; s = 0; v = w;
+    }
+    _hue = h; _sat = s; _bri = v; _alpha = a;
+    _board.hue = h; _board.saturation = s; _board.brightness = v;
+    [_board refresh];
+    _strip.hue = h;
+    [_strip refresh];
+    [self applyCurrentColor];
+}
+
+- (void)segmentChanged {
+    _isSend = _sideSeg.selectedSegmentIndex == 0;
+    _isDark = _modeSeg.selectedSegmentIndex == 1;
+    [self loadCurrentItem];
+}
+
+- (void)sliderChanged:(UISlider *)slider {
+    CGFloat r = _sliders[0].value / 255.0;
+    CGFloat g = _sliders[1].value / 255.0;
+    CGFloat b = _sliders[2].value / 255.0;
+    _alpha = _sliders[3].value / 100.0;
+    UIColor *color = [UIColor colorWithRed:r green:g blue:b alpha:_alpha];
+    CGFloat h = 0, s = 0, v = 0, a = 1;
+    if ([color getHue:&h saturation:&s brightness:&v alpha:&a]) {
+        // 灰阶时色相无意义，保留原色相避免色板跳变
+        if (s > 0.001) _hue = h;
+        _sat = s; _bri = v;
+    }
+    _board.hue = _hue; _board.saturation = _sat; _board.brightness = _bri;
+    [_board refresh];
+    _strip.hue = _hue;
+    [_strip refresh];
+    [self applyCurrentColor];
+}
+
+- (void)presetTapped:(UIButton *)sender {
+    UIColor *color = objc_getAssociatedObject(sender, "bmPresetColor");
+    if (!color) return;
+    CGFloat h = 0, s = 0, v = 0, a = 1;
+    if (![color getHue:&h saturation:&s brightness:&v alpha:&a]) {
+        CGFloat w = 0;
+        [color getWhite:&w alpha:&a];
+        h = _hue; s = 0; v = w;
+    }
+    _hue = h; _sat = s; _bri = v; _alpha = 1;
+    _board.hue = h; _board.saturation = s; _board.brightness = v;
+    [_board refresh];
+    _strip.hue = h;
+    [_strip refresh];
+    [self applyCurrentColor];
+}
+
+- (void)resetTapped {
+    NSString *key = BMColorKey(_isSend, _isDark);
+    [_draft removeObjectForKey:key];
+    // 用默认色载入，并标记确认时清掉已存自定义（草稿放默认色等效）
+    _draft[key] = BMDefaultColor(_isSend, _isDark);
+    [self loadCurrentItem];
+}
+
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil]; // 不保存
+}
+
+- (void)confirmTapped {
+    for (NSString *key in _draft) {
+        BMSetCustomColor(key, _draft[key]);
+    }
+    BMLog([NSString stringWithFormat:@"color set: %@ items via picker page",
+           @(_draft.count)]);
+    [[BMSettingsHelper shared] refreshVisibleBubbles];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (void)textFieldDidEndEditing:(UITextField *)textField {
+    if (textField == _hexField) {
+        NSString *hex = [[textField.text stringByReplacingOccurrencesOfString:@"#"
+                                                                    withString:@""]
+                         stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceCharacterSet]];
+        unsigned int rgb = 0;
+        if (hex.length == 6 &&
+            [[NSScanner scannerWithString:hex] scanHexInt:&rgb]) {
+            UIColor *color = [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                                             green:((rgb >> 8) & 0xFF) / 255.0
+                                              blue:(rgb & 0xFF) / 255.0
+                                             alpha:_alpha];
+            CGFloat h = 0, s = 0, v = 0, a = 1;
+            if ([color getHue:&h saturation:&s brightness:&v alpha:&a]) {
+                if (s > 0.001) _hue = h;
+                _sat = s; _bri = v;
+            }
+            _board.hue = _hue; _board.saturation = _sat; _board.brightness = _bri;
+            [_board refresh];
+            _strip.hue = _hue;
+            [_strip refresh];
+        }
+        [self applyCurrentColor]; // 无效输入回填当前色
+        return;
+    }
+    // RGBA 数值框
+    NSInteger max = (textField.tag == 3) ? 100 : 255;
+    NSInteger value = MIN(MAX(textField.text.integerValue, 0), max);
+    _sliders[textField.tag].value = value;
+    [self sliderChanged:_sliders[textField.tag]];
+}
 @end
 
 @implementation BMSettingsHelper
@@ -467,109 +1072,6 @@ static void BMScheduleVisiblePass(UIView *cellView) {
     return vc;
 }
 
-// key 对应默认色（色盘初始色：有自定义用自定义，没有用默认）
-- (UIColor *)defaultColorForKey:(NSString *)key {
-    BOOL isSend = [key containsString:@"Send"];
-    BOOL isDark = [key containsString:@"night"];
-    return BMDefaultColor(isSend, isDark);
-}
-
-// 色盘改色：实时保存；刷新节流（拖动时回调很密，至多约 5 次/秒遍历刷新，防发热）
-- (void)pickerSaveColor:(UIColor *)color {
-    if (!self.pickerKey || !color) return;
-    BMSetCustomColor(self.pickerKey, color);
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - self.lastPickerRefresh >= 0.2) {
-        self.lastPickerRefresh = now;
-        if (self.pickerThen) self.pickerThen();
-    } else if (!self.pickerRefreshPending) {
-        self.pickerRefreshPending = YES;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            weakSelf.pickerRefreshPending = NO;
-            weakSelf.lastPickerRefresh = [NSDate timeIntervalSinceReferenceDate];
-            if (weakSelf.pickerThen) weakSelf.pickerThen();
-        });
-    }
-}
-
-- (void)colorPickerViewControllerDidSelectColor:(UIColorPickerViewController *)viewController {
-    [self pickerSaveColor:viewController.selectedColor];
-}
-
-// 关闭色盘也保存最终色并刷新一次
-- (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)viewController {
-    [self pickerSaveColor:viewController.selectedColor];
-    BMLog([NSString stringWithFormat:@"color set: %@ = picker %@", self.pickerKey, viewController.selectedColor]);
-    if (self.pickerThen) self.pickerThen();
-    self.pickerKey = nil;
-    self.pickerThen = nil;
-}
-
-- (void)showColorPickerForKey:(NSString *)key then:(void (^)(void))then {
-    if (@available(iOS 14.0, *)) {
-        self.pickerKey = key;
-        self.pickerThen = then;
-        UIColorPickerViewController *picker = [[UIColorPickerViewController alloc] init];
-        picker.delegate = self;
-        picker.supportsAlpha = NO; // 气泡不透明
-        picker.selectedColor = BMCustomColor(key) ?: [self defaultColorForKey:key];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[self topViewController] presentViewController:picker animated:YES completion:nil];
-        });
-    }
-}
-
-// 二级菜单：预设色 + 色盘自定义，选完存对应 key 并回调；恢复默认清 key
-- (void)pickColorForKey:(NSString *)key
-                  title:(NSString *)title
-                   then:(void (^)(void))then {
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:title
-                                            message:nil
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *presets = @[
-        @{@"title": @"黑",     @"color": [UIColor colorWithWhite:0.07 alpha:1]},
-        @{@"title": @"白",     @"color": [UIColor colorWithWhite:0.96 alpha:1]},
-        @{@"title": @"微信绿", @"color": [UIColor colorWithRed:0.58 green:0.93 blue:0.41 alpha:1]},
-        @{@"title": @"蓝",     @"color": [UIColor colorWithRed:0.17 green:0.50 blue:1.00 alpha:1]},
-        @{@"title": @"粉",     @"color": [UIColor colorWithRed:1.00 green:0.56 blue:0.67 alpha:1]},
-        @{@"title": @"灰",     @"color": [UIColor colorWithWhite:0.50 alpha:1]},
-    ];
-    for (NSDictionary *preset in presets) {
-        [alert addAction:[UIAlertAction actionWithTitle:preset[@"title"]
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            BMSetCustomColor(key, preset[@"color"]);
-            BMLog([NSString stringWithFormat:@"color set: %@ = %@", key, preset[@"title"]]);
-            if (then) then();
-        }]];
-    }
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"色盘自定义"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [weakSelf showColorPickerForKey:key then:then];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
-        BMSetCustomColor(key, nil);
-        BMLog([NSString stringWithFormat:@"color set: %@ = default", key]);
-        if (then) then();
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    UIViewController *top = [self topViewController];
-    alert.popoverPresentationController.sourceView = top.view;
-    // 一级菜单 dismiss 动画未完时 present 会失败，延一小步到下一 runloop
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[self topViewController] presentViewController:alert animated:YES completion:nil];
-    });
-}
-
 // 递归找可见文本气泡重新 apply（只在改色时跑一次，不轮询）
 - (void)refreshInView:(UIView *)view {
     if (BMTextCellClass && [view isKindOfClass:BMTextCellClass]) {
@@ -591,37 +1093,9 @@ static void BMScheduleVisiblePass(UIView *cellView) {
 }
 
 - (void)showSettingsMenu {
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"气泡颜色"
-                                            message:@"选要改的一项"
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *items = @[
-        @{@"title": @"白天发送", @"key": @"BM_daySendColor"},
-        @{@"title": @"白天接收", @"key": @"BM_dayRecvColor"},
-        @{@"title": @"夜晚发送", @"key": @"BM_nightSendColor"},
-        @{@"title": @"夜晚接收", @"key": @"BM_nightRecvColor"},
-    ];
-    __weak typeof(self) weakSelf = self;
-    for (NSDictionary *item in items) {
-        [alert addAction:[UIAlertAction actionWithTitle:item[@"title"]
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            [weakSelf pickColorForKey:item[@"key"]
-                                title:[item[@"title"] stringByAppendingString:@"颜色"]
-                                 then:^{ [weakSelf refreshVisibleBubbles]; }];
-        }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"全部恢复默认"
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *action) {
-        for (NSDictionary *item in items) BMSetCustomColor(item[@"key"], nil);
-        [weakSelf refreshVisibleBubbles];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    alert.popoverPresentationController.sourceView = [self topViewController].view;
-    [[self topViewController] presentViewController:alert animated:YES completion:nil];
+    BMColorPickerVC *picker = [[BMColorPickerVC alloc] init];
+    picker.modalPresentationStyle = UIModalPresentationPageSheet;
+    [[self topViewController] presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)settingsButtonTapped:(id)sender {
@@ -747,7 +1221,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v1.0 loaded ===");
+        BMLog(@"=== BubbleMerge v1.1 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
