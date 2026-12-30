@@ -10,7 +10,7 @@ LDFLAGS := -target $(TARGET) -isysroot $(SDK) -dynamiclib \
            -framework Foundation -framework UIKit -framework QuartzCore
 
 SOURCES := Sources/BubbleMergeProbe.m
-OUTPUT := build/BubbleMergeProbe.dylib
+OUTPUT := build/BubbleMerge.dylib
 
 all: $(OUTPUT)
 
