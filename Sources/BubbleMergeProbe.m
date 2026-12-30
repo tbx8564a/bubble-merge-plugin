@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v0.4
+// 消息合并分组圆角气泡插件 — 正式版 v0.5
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -14,7 +14,8 @@
 //   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
 //     （大 20pt / 小 6pt），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
-//   - 改色设置：聊天页三指长按弹出选色（发送/接收分别选），存 NSUserDefaults。
+//   - 改色设置：聊天页三指长按，一级选白天发送/白天接收/夜晚发送/夜晚接收，
+//     二级选预设色，四项独立存 NSUserDefaults，当前模式立即刷新。
 //
 // 轻量化（硬要求：不发热）：
 //   - 无轮询、无定时器；只在 cell layoutSubviews 时处理。
@@ -86,18 +87,19 @@ static void BMSetCustomColor(NSString *key, UIColor *color) {
     }
 }
 
-// 默认：发送黑 / 接收白（深色模式接收深灰，避免刺眼）
-static UIColor *BMSendColor(void) {
-    return BMCustomColor(@"BM_sendColor") ?: [UIColor colorWithWhite:0.07 alpha:1];
+// 四项独立颜色：白天发送/白天接收/夜晚发送/夜晚接收。
+// 默认：白天发送黑、接收白；夜晚发送黑、接收深灰（避免刺眼）。
+static NSString *BMColorKey(BOOL isSend, BOOL isDark) {
+    if (isDark) return isSend ? @"BM_nightSendColor" : @"BM_nightRecvColor";
+    return isSend ? @"BM_daySendColor" : @"BM_dayRecvColor";
 }
-static UIColor *BMRecvColor(void) {
-    UIColor *custom = BMCustomColor(@"BM_recvColor");
-    if (custom) return custom;
-    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
-        return trait.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:0.16 alpha:1]
-            : [UIColor colorWithWhite:0.96 alpha:1];
-    }];
+static UIColor *BMDefaultColor(BOOL isSend, BOOL isDark) {
+    if (isSend) return [UIColor colorWithWhite:0.07 alpha:1];
+    return [UIColor colorWithWhite:(isDark ? 0.16 : 0.96) alpha:1];
+}
+static UIColor *BMColorFor(BOOL isSend, UITraitCollection *trait) {
+    BOOL isDark = trait.userInterfaceStyle == UIUserInterfaceStyleDark;
+    return BMCustomColor(BMColorKey(isSend, isDark)) ?: BMDefaultColor(isSend, isDark);
 }
 
 // 按背景亮度选文字色：亮底黑字，暗底白字
@@ -295,7 +297,7 @@ static void BMApplyToCellView(UIView *cellView) {
     BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
     CGSize size = container.bounds.size;
     if (size.width < 1 || size.height < 1) return;
-    UIColor *bg = isSend ? BMSendColor() : BMRecvColor();
+    UIColor *bg = BMColorFor(isSend, container.traitCollection);
     UIColor *resolvedBg = [bg resolvedColorWithTraitCollection:container.traitCollection];
 
     // 每次 layout 都确保（轻量判断，值没变不重设）：
@@ -410,93 +412,43 @@ static void BMScheduleVisiblePass(UIView *cellView) {
 
 @interface BMSettingsHelper : NSObject
 + (instancetype)shared;
-- (void)handleGesture:(UIGestureRecognizer *)gesture;
-@end
-
-@implementation BMSettingsHelper
-+ (instancetype)shared {
-    static BMSettingsHelper *helper;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ helper = [BMSettingsHelper new]; });
-    return helper;
-}
-
-- (UIViewController *)topViewController {
-    UIWindow *window = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow) { window = w; break; }
-    }
-    UIViewController *vc = window.rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    return vc;
-}
-
-- (NSArray<NSDictionary *> *)presets {
-    return @[
-        @{@"name": @"黑色",   @"color": [UIColor colorWithWhite:0.07 alpha:1]},
-        @{@"name": @"白色",   @"color": [UIColor colorWithWhite:0.96 alpha:1]},
-        @{@"name": @"微信绿", @"color": [UIColor colorWithRed:0.58 green:0.93 blue:0.41 alpha:1]},
-        @{@"name": @"蓝色",   @"color": [UIColor colorWithRed:0.20 green:0.55 blue:1.00 alpha:1]},
-        @{@"name": @"粉色",   @"color": [UIColor colorWithRed:1.00 green:0.60 blue:0.75 alpha:1]},
-        @{@"name": @"灰色",   @"color": [UIColor colorWithWhite:0.55 alpha:1]},
-    ];
-}
-
-- (void)refreshVisibleBubbles {
-    BMColorVersion++;
-    BMLog([NSString stringWithFormat:@"color changed: send=%@ recv=%@",
-           BMSendColor(), BMRecvColor()]);
-    Class textCls = BMTextCellClass;
-    if (!textCls) return;
-    for (UIWindow *window in UIApplication.sharedApplication.windows) {
-        [self refreshInView:window textClass:textCls depth:0];
-    }
-}
-
-- (void)refreshInView:(UIView *)view textClass:(Class)textCls depth:(NSInteger)depth {
-    if (depth > 8) return;
-    if ([view isKindOfClass:textCls]) BMApplyToCellView(view);
-    for (UIView *sub in view.subviews) {
-        [self refreshInView:sub textClass:textCls depth:depth + 1];
-    }
-}
-
-- (void)pickColorForKey:(NSString *)key title:(NSString *)title
-                   then:(void (^)(void))then {
+- (void)showSettingsMenu {
     UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:title
-                                            message:nil
+        [UIAlertController alertControllerWithTitle:@"气泡颜色"
+                                            message:@"选要改的一项"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSDictionary *preset in [self presets]) {
-        [alert addAction:[UIAlertAction actionWithTitle:preset[@"name"]
+    NSArray *items = @[
+        @{@"title": @"白天发送", @"key": @"BM_daySendColor"},
+        @{@"title": @"白天接收", @"key": @"BM_dayRecvColor"},
+        @{@"title": @"夜晚发送", @"key": @"BM_nightSendColor"},
+        @{@"title": @"夜晚接收", @"key": @"BM_nightRecvColor"},
+    ];
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *item in items) {
+        [alert addAction:[UIAlertAction actionWithTitle:item[@"title"]
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *action) {
-            BMSetCustomColor(key, preset[@"color"]);
-            if (then) then();
+            [weakSelf pickColorForKey:item[@"key"]
+                                title:[item[@"title"] stringByAppendingString:@"颜色"]
+                                 then:^{ [weakSelf refreshVisibleBubbles]; }];
         }]];
     }
-    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+    [alert addAction:[UIAlertAction actionWithTitle:@"全部恢复默认"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
-        BMSetCustomColor(key, nil);
-        if (then) then();
+        for (NSDictionary *item in items) BMSetCustomColor(item[@"key"], nil);
+        [weakSelf refreshVisibleBubbles];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
-    // iPad 适配，避免崩
     alert.popoverPresentationController.sourceView = [self topViewController].view;
     [[self topViewController] presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)handleGesture:(UIGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
-    __weak typeof(self) weakSelf = self;
-    [self pickColorForKey:@"BM_sendColor" title:@"发送气泡颜色" then:^{
-        [weakSelf pickColorForKey:@"BM_recvColor" title:@"接收气泡颜色" then:^{
-            [weakSelf refreshVisibleBubbles];
-        }];
-    }];
+    [self showSettingsMenu];
 }
 @end
 
@@ -554,7 +506,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v0.4 loaded ===");
+        BMLog(@"=== BubbleMerge v0.5 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
