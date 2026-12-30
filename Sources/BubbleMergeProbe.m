@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v0.2
+// 消息合并分组圆角气泡插件 — 正式版 v0.3
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -21,7 +21,7 @@
 //   - 状态缓存：容器尺寸/位置/颜色版本没变就直接跳过，滑动不重复计算。
 //   - mask 路径按 尺寸+位置+方向 缓存复用。
 //   - 邻居修正用 dispatch_async 合并成一轮可见 cell 检查，不逐个重复跑。
-//   - 日志默认关，不写文件。
+//   - 诊断日志只写启动/hook 结果几行到 Documents/BubbleMerge.log，不写滚动日志。
 //
 // 不崩原则：所有微信类 NSClassFromString 动态查找，找不到就跳过；
 //           识别不了的气泡容器原样不动。
@@ -37,6 +37,24 @@ static const CGFloat kBMBigRadius   = 20.0;
 static const CGFloat kBMSmallRadius = 6.0;
 
 static Class BMTextCellClass = Nil;
+
+#pragma mark - 诊断日志（极轻量，只写启动几行）
+
+static void BMLog(NSString *line) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs) return;
+    NSString *path = [docs stringByAppendingPathComponent:@"BubbleMerge.log"];
+    NSString *text = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], line];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [fh seekToEndOfFile];
+    [fh writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+    [fh closeFile];
+}
 
 typedef NS_ENUM(NSInteger, BMGroupPosition) {
     BMGroupSingle = 0,  // 单条：靠头像下角小
@@ -270,6 +288,8 @@ static char kBMScheduledKey;
 static void BMApplyToCellView(UIView *cellView) {
     UIView *container = BMBubbleContainer(cellView);
     if (!container) return;
+    static dispatch_once_t onceApply;
+    dispatch_once(&onceApply, ^{ BMLog(@"first bubble container found, applying"); });
     BOOL isSend = BMIsSendContainer(container, cellView);
     BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
     CGSize size = container.bounds.size;
@@ -470,32 +490,42 @@ static void BM_viewDidLoad(UIViewController *self, SEL _cmd) {
     [self.view addGestureRecognizer:gesture];
 }
 
+// 安全 swizzle：先用 class_addMethod 把原实现复制到目标类自己身上
+// （方法若继承自父类，这一步在目标类上新增同名方法；若目标类已有，add 失败无妨），
+// 再只改目标类自己的方法实现，绝不波及父类/所有 UIView/UIViewController。
+static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
+    if (!cls) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    IMP orig = method_getImplementation(m);
+    const char *types = method_getTypeEncoding(m);
+    class_addMethod(cls, sel, orig, types); // 已有自有方法时返回 NO，正常
+    Method target = class_getInstanceMethod(cls, sel);
+    if (!target) return NO;
+    if (origOut) *origOut = orig;
+    method_setImplementation(target, newIMP);
+    return YES;
+}
+
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        // 气泡 layout hook：挂 TextMessageCellView 的 layoutSubviews
-        // （若它未重写，方法在父类上，函数内已按类过滤）
+        BMLog(@"=== BubbleMerge v0.3 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
-        if (BMTextCellClass) {
-            Method m = class_getInstanceMethod(BMTextCellClass, @selector(layoutSubviews));
-            Method base = class_getInstanceMethod([UIView class], @selector(layoutSubviews));
-            // 若 layoutSubviews 只是 UIView 的实现，绝不 hook（会波及所有视图）
-            if (m && base && method_getImplementation(m) != method_getImplementation(base)) {
-                orig_layoutSubviews = method_getImplementation(m);
-                method_setImplementation(m, (IMP)BM_layoutSubviews);
-            }
-        }
-        // 设置手势 hook：聊天页 viewDidLoad
+        BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
+               BMTextCellClass ? @"found" : @"NOT FOUND"]);
+        BOOL layoutOK = BMSwizzleOnClass(BMTextCellClass, @selector(layoutSubviews),
+                                         (IMP)BM_layoutSubviews, &orig_layoutSubviews);
+        BMLog([NSString stringWithFormat:@"layoutSubviews hook: %@",
+               layoutOK ? @"OK" : @"FAILED"]);
+
         Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
-        if (chatCls) {
-            Method m = class_getInstanceMethod(chatCls, @selector(viewDidLoad));
-            Method base = class_getInstanceMethod([UIViewController class], @selector(viewDidLoad));
-            // 若 viewDidLoad 只是 UIViewController 的实现，绝不 hook（会波及所有页面）
-            if (m && base && method_getImplementation(m) != method_getImplementation(base)) {
-                orig_viewDidLoad = method_getImplementation(m);
-                method_setImplementation(m, (IMP)BM_viewDidLoad);
-            }
-        }
+        BMLog([NSString stringWithFormat:@"BaseMsgContentViewController: %@",
+               chatCls ? @"found" : @"NOT FOUND"]);
+        BOOL loadOK = BMSwizzleOnClass(chatCls, @selector(viewDidLoad),
+                                       (IMP)BM_viewDidLoad, &orig_viewDidLoad);
+        BMLog([NSString stringWithFormat:@"viewDidLoad hook: %@",
+               loadOK ? @"OK" : @"FAILED"]);
         // 类不存在就什么都不做，绝不崩
     });
 }
