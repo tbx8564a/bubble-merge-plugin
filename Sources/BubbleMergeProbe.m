@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v0.6
+// 消息合并分组圆角气泡插件 — 正式版 v0.7
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -15,7 +15,8 @@
 //     （大 16pt / 小 5pt，更接近 Muse 的方圆角），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
 //   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
-//     一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选预设色，
+//     一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选预设色或色盘自定义
+//     （UIColorPickerViewController，选色实时保存刷新），
 //     四项独立存 NSUserDefaults，当前模式立即刷新。
 //
 // 轻量化（硬要求：不发热）：
@@ -411,7 +412,11 @@ static void BMScheduleVisiblePass(UIView *cellView) {
 
 #pragma mark - 改色设置（「我/设置」页顶部按钮行）
 
-@interface BMSettingsHelper : NSObject
+@interface BMSettingsHelper : NSObject <UIColorPickerViewControllerDelegate>
+@property (nonatomic, copy) NSString *pickerKey;      // 色盘正在改的 key
+@property (nonatomic, copy) void (^pickerThen)(void); // 色盘改色后刷新回调
+@property (nonatomic) NSTimeInterval lastPickerRefresh;
+@property (nonatomic) BOOL pickerRefreshPending;
 + (instancetype)shared;
 - (void)showSettingsMenu;
 - (void)settingsButtonTapped:(id)sender;
@@ -459,7 +464,61 @@ static void BMScheduleVisiblePass(UIView *cellView) {
     return vc;
 }
 
-// 二级菜单：预设色，选完存对应 key 并回调；恢复默认清 key
+// key 对应默认色（色盘初始色：有自定义用自定义，没有用默认）
+- (UIColor *)defaultColorForKey:(NSString *)key {
+    BOOL isSend = [key containsString:@"Send"];
+    BOOL isDark = [key containsString:@"night"];
+    return BMDefaultColor(isSend, isDark);
+}
+
+// 色盘改色：实时保存；刷新节流（拖动时回调很密，至多约 5 次/秒遍历刷新，防发热）
+- (void)pickerSaveColor:(UIColor *)color {
+    if (!self.pickerKey || !color) return;
+    BMSetCustomColor(self.pickerKey, color);
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.lastPickerRefresh >= 0.2) {
+        self.lastPickerRefresh = now;
+        if (self.pickerThen) self.pickerThen();
+    } else if (!self.pickerRefreshPending) {
+        self.pickerRefreshPending = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            weakSelf.pickerRefreshPending = NO;
+            weakSelf.lastPickerRefresh = [NSDate timeIntervalSinceReferenceDate];
+            if (weakSelf.pickerThen) weakSelf.pickerThen();
+        });
+    }
+}
+
+- (void)colorPickerViewControllerDidSelectColor:(UIColorPickerViewController *)viewController {
+    [self pickerSaveColor:viewController.selectedColor];
+}
+
+// 关闭色盘也保存最终色并刷新一次
+- (void)colorPickerViewControllerDidFinish:(UIColorPickerViewController *)viewController {
+    [self pickerSaveColor:viewController.selectedColor];
+    BMLog([NSString stringWithFormat:@"color set: %@ = picker %@", self.pickerKey, viewController.selectedColor]);
+    if (self.pickerThen) self.pickerThen();
+    self.pickerKey = nil;
+    self.pickerThen = nil;
+}
+
+- (void)showColorPickerForKey:(NSString *)key then:(void (^)(void))then {
+    if (@available(iOS 14.0, *)) {
+        self.pickerKey = key;
+        self.pickerThen = then;
+        UIColorPickerViewController *picker = [[UIColorPickerViewController alloc] init];
+        picker.delegate = self;
+        picker.supportsAlpha = NO; // 气泡不透明
+        picker.selectedColor = BMCustomColor(key) ?: [self defaultColorForKey:key];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[self topViewController] presentViewController:picker animated:YES completion:nil];
+        });
+    }
+}
+
+// 二级菜单：预设色 + 色盘自定义，选完存对应 key 并回调；恢复默认清 key
 - (void)pickColorForKey:(NSString *)key
                   title:(NSString *)title
                    then:(void (^)(void))then {
@@ -484,6 +543,12 @@ static void BMScheduleVisiblePass(UIView *cellView) {
             if (then) then();
         }]];
     }
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"色盘自定义"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf showColorPickerForKey:key then:then];
+    }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
@@ -678,7 +743,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v0.6 loaded ===");
+        BMLog(@"=== BubbleMerge v0.7 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
