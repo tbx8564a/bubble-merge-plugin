@@ -300,7 +300,7 @@ static void BMApplyToCellView(UIView *cellView) {
     if (size.width < 1 || size.height < 1) return;
     // 间距不改（微信原生间距与 Muse 一致）；只清掉可能残留的 transform
     if (container.transform.tx != 0 || container.transform.ty != 0) {
-        container.transform = CGAffineTransformIdentity;
+        { CGAffineTransform t = {1,0,0,1,0,0}; container.transform = t; }
     }
     UIColor *bg = BMColorFor(isSend, container.traitCollection);
     UIColor *resolvedBg = [bg resolvedColorWithTraitCollection:container.traitCollection];
