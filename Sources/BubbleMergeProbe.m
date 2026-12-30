@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v0.3
+// 消息合并分组圆角气泡插件 — 正式版 v0.4
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -11,14 +11,15 @@
 //
 // 本版做法：
 //   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
-//   - 隐藏 YYAsyncImageView 背景图，容器 backgroundColor 改色，
-//     CAShapeLayer mask 做 Muse 形状分组圆角（大 20pt / 小 6pt）。
+//   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
+//     （大 20pt / 小 6pt），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
 //   - 改色设置：聊天页三指长按弹出选色（发送/接收分别选），存 NSUserDefaults。
 //
 // 轻量化（硬要求：不发热）：
 //   - 无轮询、无定时器；只在 cell layoutSubviews 时处理。
-//   - 状态缓存：容器尺寸/位置/颜色版本没变就直接跳过，滑动不重复计算。
+//   - 每次 layout 轻量确保背景图 hidden/背景层/mask 在位（值没变不重设），
+//     防微信复用或主题盒子在 layout 后覆盖；缓存只省路径计算。
 //   - mask 路径按 尺寸+位置+方向 缓存复用。
 //   - 邻居修正用 dispatch_async 合并成一轮可见 cell 检查，不逐个重复跑。
 //   - 诊断日志只写启动/hook 结果几行到 Documents/BubbleMerge.log，不写滚动日志。
@@ -285,39 +286,52 @@ static UIBezierPath *BMGroupedPath(CGSize size, BMGroupPosition pos, BOOL isSend
 static char kBMStateKey;
 static char kBMScheduledKey;
 
+static char kBMBgLayerKey;
+
 static void BMApplyToCellView(UIView *cellView) {
     UIView *container = BMBubbleContainer(cellView);
     if (!container) return;
-    static dispatch_once_t onceApply;
-    dispatch_once(&onceApply, ^{ BMLog(@"first bubble container found, applying"); });
     BOOL isSend = BMIsSendContainer(container, cellView);
     BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
     CGSize size = container.bounds.size;
     if (size.width < 1 || size.height < 1) return;
-
-    // 状态没变直接跳过（尺寸+位置+方向+颜色版本+深浅模式）
-    NSString *state = [NSString stringWithFormat:@"%.0fx%.0f-%ld-%d-%ld-%ld",
-                       size.width, size.height, (long)pos, isSend,
-                       (long)BMColorVersion,
-                       (long)container.traitCollection.userInterfaceStyle];
-    // 微信复用 cell 时可能把背景图重新显示/改回底色，状态命中也要核对这两项
-    BOOL bgImageVisible = NO;
-    for (UIView *inner in container.subviews) {
-        if (BMClassNameIs(inner, @"YYAsyncImageView") && !inner.hidden) bgImageVisible = YES;
-    }
-    if (!bgImageVisible &&
-        [objc_getAssociatedObject(container, &kBMStateKey) isEqualToString:state]) return;
-    objc_setAssociatedObject(container, &kBMStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
     UIColor *bg = isSend ? BMSendColor() : BMRecvColor();
-    container.backgroundColor = bg;
+    UIColor *resolvedBg = [bg resolvedColorWithTraitCollection:container.traitCollection];
 
-    // 隐藏原气泡背景图（含小尾巴），只藏容器直接子视图里的那张
+    // 每次 layout 都确保（轻量判断，值没变不重设）：
+    // 微信复用 cell 会重显背景图，主题盒子/锤子可能在 layout 后覆盖，
+    // 不能靠状态缓存整段跳过。
     for (UIView *inner in container.subviews) {
-        if (BMClassNameIs(inner, @"YYAsyncImageView")) inner.hidden = YES;
+        if (BMClassNameIs(inner, @"YYAsyncImageView") && !inner.hidden) {
+            inner.hidden = YES;
+        }
+    }
+    if (container.backgroundColor != nil &&
+        ![container.backgroundColor isEqual:[UIColor clearColor]]) {
+        container.backgroundColor = [UIColor clearColor];
     }
 
-    // mask 圆角（复用已有 mask layer）
+    UIBezierPath *path = BMGroupedPath(size, pos, isSend); // 路径走缓存
+
+    // 自加背景层填色（不依赖容器底色），插到最底层
+    CAShapeLayer *bgLayer = objc_getAssociatedObject(container, &kBMBgLayerKey);
+    if (!bgLayer || bgLayer.superlayer != container.layer) {
+        bgLayer = [CAShapeLayer layer];
+        bgLayer.name = @"BMGroupedBg";
+        [container.layer insertSublayer:bgLayer atIndex:0];
+        objc_setAssociatedObject(container, &kBMBgLayerKey, bgLayer,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!CGRectEqualToRect(bgLayer.frame, container.bounds)) {
+        bgLayer.frame = container.bounds;
+    }
+    if (bgLayer.path != path.CGPath) bgLayer.path = path.CGPath;
+    if (!bgLayer.fillColor ||
+        !CGColorEqualToColor(bgLayer.fillColor, resolvedBg.CGColor)) {
+        bgLayer.fillColor = resolvedBg.CGColor;
+    }
+
+    // mask 圆角裁剪（复用已有 mask layer，被覆盖掉就重加）
     CAShapeLayer *mask = nil;
     if ([container.layer.mask isKindOfClass:[CAShapeLayer class]] &&
         [container.layer.mask.name isEqualToString:@"BMGroupedMask"]) {
@@ -327,21 +341,45 @@ static void BMApplyToCellView(UIView *cellView) {
         mask.name = @"BMGroupedMask";
         container.layer.mask = mask;
     }
-    mask.frame = container.bounds;
-    mask.path = BMGroupedPath(size, pos, isSend).CGPath;
+    if (!CGRectEqualToRect(mask.frame, container.bounds)) {
+        mask.frame = container.bounds;
+    }
+    if (mask.path != path.CGPath) mask.path = path.CGPath;
 
-    // 文字颜色
-    UIColor *textColor = BMTextColorForBackground(bg, container.traitCollection);
-    for (UIView *inner in container.subviews) {
-        if ([inner isKindOfClass:[UILabel class]]) {
-            ((UILabel *)inner).textColor = [textColor colorWithAlphaComponent:0.65];
-        } else if (BMClassNameIs(inner, @"RichTextView") &&
-                   [inner respondsToSelector:@selector(setTextColor:)]) {
-            // 【未验证】RichTextView 是否吃 textColor（富文本可能自带颜色），
-            // 不吃也无害，下一版按实测再调整
-            ((void (*)(id, SEL, UIColor *))objc_msgSend)(inner, @selector(setTextColor:), textColor);
+    // 文字颜色：状态没变跳过（尺寸+位置+方向+颜色版本+深浅模式）
+    NSString *state = [NSString stringWithFormat:@"%.0fx%.0f-%ld-%d-%ld-%ld",
+                       size.width, size.height, (long)pos, isSend,
+                       (long)BMColorVersion,
+                       (long)container.traitCollection.userInterfaceStyle];
+    BOOL stateChanged =
+        ![objc_getAssociatedObject(container, &kBMStateKey) isEqualToString:state];
+    if (stateChanged) {
+        objc_setAssociatedObject(container, &kBMStateKey, state,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIColor *textColor = BMTextColorForBackground(bg, container.traitCollection);
+        for (UIView *inner in container.subviews) {
+            if ([inner isKindOfClass:[UILabel class]]) {
+                ((UILabel *)inner).textColor = [textColor colorWithAlphaComponent:0.65];
+            } else if (BMClassNameIs(inner, @"RichTextView") &&
+                       [inner respondsToSelector:@selector(setTextColor:)]) {
+                // 【未验证】RichTextView 是否吃 textColor，不吃也无害
+                ((void (*)(id, SEL, UIColor *))objc_msgSend)(inner, @selector(setTextColor:), textColor);
+            }
         }
     }
+
+    static dispatch_once_t onceApply;
+    dispatch_once(&onceApply, ^{
+        BOOL bgHidden = YES;
+        for (UIView *inner in container.subviews) {
+            if (BMClassNameIs(inner, @"YYAsyncImageView") && !inner.hidden) bgHidden = NO;
+        }
+        BMLog([NSString stringWithFormat:
+               @"first apply: container frame=%@ isSend=%d pos=%ld color=%@ bgImageHidden=%d bgLayer=%@",
+               NSStringFromCGRect(container.frame), isSend, (long)pos,
+               resolvedBg, bgHidden,
+               bgLayer.superlayer == container.layer ? @"inPlace" : @"MISSING"]);
+    });
 }
 
 // 邻居可能后于本 cell layout，合并一轮可见 cell 修正（每 runloop 至多一轮）
@@ -406,6 +444,8 @@ static void BMScheduleVisiblePass(UIView *cellView) {
 
 - (void)refreshVisibleBubbles {
     BMColorVersion++;
+    BMLog([NSString stringWithFormat:@"color changed: send=%@ recv=%@",
+           BMSendColor(), BMRecvColor()]);
     Class textCls = BMTextCellClass;
     if (!textCls) return;
     for (UIWindow *window in UIApplication.sharedApplication.windows) {
@@ -474,12 +514,13 @@ static void BM_layoutSubviews(UIView *self, SEL _cmd) {
     }
 }
 
-static IMP orig_viewDidLoad = NULL;
+static IMP orig_viewDidAppear = NULL;
 static char kBMGestureKey;
-static void BM_viewDidLoad(UIViewController *self, SEL _cmd) {
-    if (orig_viewDidLoad) {
-        ((void (*)(id, SEL))orig_viewDidLoad)(self, _cmd);
+static void BM_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
+    if (orig_viewDidAppear) {
+        ((void (*)(id, SEL, BOOL))orig_viewDidAppear)(self, _cmd, animated);
     }
+    // viewDidAppear 时 view 已就绪再加手势，只加一次
     if (objc_getAssociatedObject(self, &kBMGestureKey)) return;
     objc_setAssociatedObject(self, &kBMGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UILongPressGestureRecognizer *gesture =
@@ -487,7 +528,10 @@ static void BM_viewDidLoad(UIViewController *self, SEL _cmd) {
                                                       action:@selector(handleGesture:)];
     gesture.numberOfTouchesRequired = 3;
     gesture.minimumPressDuration = 0.8;
+    gesture.cancelsTouchesInView = NO;
     [self.view addGestureRecognizer:gesture];
+    BMLog([NSString stringWithFormat:@"three-finger gesture added: %@",
+           [self.view.gestureRecognizers containsObject:gesture] ? @"OK" : @"FAILED"]);
 }
 
 // 安全 swizzle：先用 class_addMethod 把原实现复制到目标类自己身上
@@ -510,7 +554,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v0.3 loaded ===");
+        BMLog(@"=== BubbleMerge v0.4 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
@@ -522,9 +566,9 @@ static void BMInit(void) {
         Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
         BMLog([NSString stringWithFormat:@"BaseMsgContentViewController: %@",
                chatCls ? @"found" : @"NOT FOUND"]);
-        BOOL loadOK = BMSwizzleOnClass(chatCls, @selector(viewDidLoad),
-                                       (IMP)BM_viewDidLoad, &orig_viewDidLoad);
-        BMLog([NSString stringWithFormat:@"viewDidLoad hook: %@",
+        BOOL loadOK = BMSwizzleOnClass(chatCls, @selector(viewDidAppear:),
+                                       (IMP)BM_viewDidAppear, &orig_viewDidAppear);
+        BMLog([NSString stringWithFormat:@"viewDidAppear hook: %@",
                loadOK ? @"OK" : @"FAILED"]);
         // 类不存在就什么都不做，绝不崩
     });
