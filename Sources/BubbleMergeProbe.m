@@ -412,6 +412,115 @@ static void BMScheduleVisiblePass(UIView *cellView) {
 
 @interface BMSettingsHelper : NSObject
 + (instancetype)shared;
+- (void)showSettingsMenu;
+- (void)handleGesture:(UIGestureRecognizer *)gesture;
+- (void)pickColorForKey:(NSString *)key
+                  title:(NSString *)title
+                   then:(void (^)(void))then;
+- (void)refreshVisibleBubbles;
+- (UIViewController *)topViewController;
+@end
+
+@implementation BMSettingsHelper
+
++ (instancetype)shared {
+    static BMSettingsHelper *instance;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ instance = [[BMSettingsHelper alloc] init]; });
+    return instance;
+}
+
+// 当前最顶层 VC：key window 根 VC 起，跟随 presented / 导航栈 / tab 选中页
+- (UIViewController *)topViewController {
+    UIWindow *window = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow) { window = w; break; }
+        }
+        if (window) break;
+    }
+    if (!window) window = [UIApplication sharedApplication].windows.firstObject;
+    UIViewController *vc = window.rootViewController;
+    while (vc) {
+        if (vc.presentedViewController) {
+            vc = vc.presentedViewController;
+        } else if ([vc isKindOfClass:[UINavigationController class]] &&
+                   ((UINavigationController *)vc).visibleViewController) {
+            vc = ((UINavigationController *)vc).visibleViewController;
+        } else if ([vc isKindOfClass:[UITabBarController class]] &&
+                   ((UITabBarController *)vc).selectedViewController) {
+            vc = ((UITabBarController *)vc).selectedViewController;
+        } else {
+            break;
+        }
+    }
+    return vc;
+}
+
+// 二级菜单：预设色，选完存对应 key 并回调；恢复默认清 key
+- (void)pickColorForKey:(NSString *)key
+                  title:(NSString *)title
+                   then:(void (^)(void))then {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *presets = @[
+        @{@"title": @"黑",     @"color": [UIColor colorWithWhite:0.07 alpha:1]},
+        @{@"title": @"白",     @"color": [UIColor colorWithWhite:0.96 alpha:1]},
+        @{@"title": @"微信绿", @"color": [UIColor colorWithRed:0.58 green:0.93 blue:0.41 alpha:1]},
+        @{@"title": @"蓝",     @"color": [UIColor colorWithRed:0.17 green:0.50 blue:1.00 alpha:1]},
+        @{@"title": @"粉",     @"color": [UIColor colorWithRed:1.00 green:0.56 blue:0.67 alpha:1]},
+        @{@"title": @"灰",     @"color": [UIColor colorWithWhite:0.50 alpha:1]},
+    ];
+    for (NSDictionary *preset in presets) {
+        [alert addAction:[UIAlertAction actionWithTitle:preset[@"title"]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            BMSetCustomColor(key, preset[@"color"]);
+            BMLog([NSString stringWithFormat:@"color set: %@ = %@", key, preset[@"title"]]);
+            if (then) then();
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        BMSetCustomColor(key, nil);
+        BMLog([NSString stringWithFormat:@"color set: %@ = default", key]);
+        if (then) then();
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    UIViewController *top = [self topViewController];
+    alert.popoverPresentationController.sourceView = top.view;
+    // 一级菜单 dismiss 动画未完时 present 会失败，延一小步到下一 runloop
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[self topViewController] presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+// 递归找可见文本气泡重新 apply（只在改色时跑一次，不轮询）
+- (void)refreshInView:(UIView *)view {
+    if (BMTextCellClass && [view isKindOfClass:BMTextCellClass]) {
+        BMApplyToCellView(view);
+    }
+    for (UIView *sub in view.subviews) {
+        [self refreshInView:sub];
+    }
+}
+
+- (void)refreshVisibleBubbles {
+    BMColorVersion++; // 令文字色状态缓存失效
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            [self refreshInView:window];
+        }
+    }
+}
+
 - (void)showSettingsMenu {
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"气泡颜色"
