@@ -37,8 +37,8 @@
 
 #pragma mark - 常量
 
-static const CGFloat kBMBigRadius   = 16.0;
-static const CGFloat kBMSmallRadius = 5.0;
+static const CGFloat kBMBigRadius   = 18.0;
+static const CGFloat kBMSmallRadius = 6.0;
 
 static Class BMTextCellClass = Nil;
 
@@ -257,10 +257,10 @@ static UIBezierPath *BMGroupedPath(CGSize size, BMGroupPosition pos, BOOL isSend
     CGFloat small = MIN(kBMSmallRadius, big);
     CGFloat tl = big, tr = big, br = big, bl = big;
     if (isSend) { // 头像在右
-        if (pos == BMGroupSingle || pos == BMGroupFirst || pos == BMGroupMiddle) br = small;
+        if (pos == BMGroupFirst || pos == BMGroupMiddle) br = small;
         if (pos == BMGroupMiddle || pos == BMGroupLast) tr = small;
     } else {      // 头像在左
-        if (pos == BMGroupSingle || pos == BMGroupFirst || pos == BMGroupMiddle) bl = small;
+        if (pos == BMGroupFirst || pos == BMGroupMiddle) bl = small;
         if (pos == BMGroupMiddle || pos == BMGroupLast) tl = small;
     }
     CGFloat w = size.width, h = size.height;
