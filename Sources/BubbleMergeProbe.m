@@ -1,11 +1,15 @@
 // BubbleMergeProbe.m
-// 气泡改色插件 — v2.0（只改颜色，不改形状、不合并）
+// 气泡改色插件 — v2.1（只改颜色，不改形状、不合并）
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
-// 做法：保留微信原生气泡图（YYAsyncImageView，含尾巴/圆角原样），
-// 把它的图片 alpha 当 mask，上面盖一层纯色 CALayer 只换颜色；
-// mask 用 contentsCenter 按图片 capInsets 做九宫格拉伸，
-// 角和尾巴不被拉变形。文字色按底色亮度自动黑/白。
+// 做法：直接对气泡图染色。拿到 YYAsyncImageView 的 image 后，
+// 生成纯色版（保留 alpha 通道形状含尾巴，RGB 全换目标色），
+// 保留原图 capInsets/resizingMode，再设回 imageView。
+// 这样原生气泡图和锤子助手等 PNG 替换气泡图（ChatRoom_Bubble_Text_…）
+// 都能改色，不再盖纯色层/mask（v2.0 盖层在图片气泡下实测没用）。
+// image 取不到时退而取 layer.contents 的图染色设回 contents；
+// 两者都取不到就原样不动，下次 layout 再试。
+// 文字色按底色亮度自动黑/白。
 // 不做分组、不做圆角 mask、不改行高、不动间距。
 //
 // 改色设置：「我/设置」页顶部「气泡颜色」按钮（不要三指），
@@ -13,8 +17,9 @@
 // RGBA 滑杆/预设/底部气泡预览，确认才保存、取消不保存，
 // 四项独立存 NSUserDefaults，保存后立即刷新。
 //
-// 轻量化：无轮询无定时器，只在 cell layout 时确保颜色层在位
-// （值没变不重设）；诊断日志只写启动几行。
+// 轻量化：无轮询无定时器，只在 cell layout 时检查气泡图是否已染色
+// （已是目标色不重设；染色结果按原图+颜色缓存，上限 32 张）；
+// 诊断日志只写启动几行。
 // 不崩：微信类动态查找，找不到跳过；识别不了的容器原样不动。
 
 #import <Foundation/Foundation.h>
@@ -129,14 +134,17 @@ static BOOL BMIsSendContainer(UIView *container, UIView *cellView) {
     return ((container.frame).origin.x + (container.frame).size.width * 0.5) > cellView.bounds.size.width / 2.0;
 }
 
-#pragma mark - 应用气泡颜色（原生形状，只换色）
+#pragma mark - 应用气泡颜色（直接染色气泡图，只换色不改形）
 
 static char kBMStateKey;
-static char kBMColorLayerKey;
+static char kBMOriginalImageKey; // bgView 上记录的原图（染色前）
+static char kBMTintedImageKey;   // bgView 上记录的染色图（已设回的那张）
+static char kBMTintColorKey;     // 上次染色用的颜色标识（RGBA 字符串）
 
 // 取气泡背景图：YYAsyncImageView 是 UIImageView 子类时有 image 属性。
-// 【未验证】8.0.81 该类是否暴露 image、异步加载完成时机；取不到就本轮不动，
-// 下次 layout 再试，绝不隐藏原图导致气泡消失。
+// 【未验证】8.0.81 该类是否暴露 image、异步加载完成时机；取不到时
+// 再退到 layer.contents（YYAsync 也可能直接设 contents 显示），
+// 两者都取不到就本轮不动，下次 layout 再试，绝不隐藏原图。
 static UIImage *BMBubbleImage(UIView *bgView) {
     if ([bgView isKindOfClass:[UIImageView class]]) {
         return ((UIImageView *)bgView).image;
@@ -148,7 +156,87 @@ static UIImage *BMBubbleImage(UIView *bgView) {
     return nil;
 }
 
-static void BMApplyToCellView(UIView *cellView) {
+static BOOL BMSetBubbleImage(UIView *bgView, UIImage *image) {
+    if ([bgView isKindOfClass:[UIImageView class]]) {
+        ((UIImageView *)bgView).image = image;
+        return YES;
+    }
+    if ([bgView respondsToSelector:@selector(setImage:)]) {
+        ((void (*)(id, SEL, UIImage *))objc_msgSend)(bgView, @selector(setImage:), image);
+        return YES;
+    }
+    return NO;
+}
+
+// 颜色标识：RGBA 四分量（取不到 RGB 时退白度），用作缓存键/状态比较
+static NSString *BMColorID(UIColor *color, CGFloat *outR, CGFloat *outG,
+                           CGFloat *outB, CGFloat *outA) {
+    CGFloat r = 0, g = 0, b = 0, a = 1;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat w = 0;
+        [color getWhite:&w alpha:&a];
+        r = g = b = w;
+    }
+    if (outR) *outR = r;
+    if (outG) *outG = g;
+    if (outB) *outB = b;
+    if (outA) *outA = a;
+    return [NSString stringWithFormat:@"%.4f,%.4f,%.4f,%.4f", r, g, b, a];
+}
+
+// 染色缓存：原图指针+尺寸+scale+capInsets+颜色 -> 染色图，上限 32 张 FIFO 淘汰。
+// 缓存条目同时保留原图引用，防止原图释放后指针被新图复用导致串图。
+static NSMutableDictionary<NSString *, NSDictionary *> *BMTintCache;
+static NSMutableArray<NSString *> *BMTintCacheOrder;
+static const NSUInteger kBMTintCacheLimit = 32;
+
+static UIImage *BMTintedImage(UIImage *original, UIColor *color) {
+    if (!original || !original.CGImage) return nil;
+    NSString *colorID = BMColorID(color, NULL, NULL, NULL, NULL);
+    UIEdgeInsets cap = original.capInsets;
+    NSString *key = [NSString stringWithFormat:@"%p|%.1fx%.1f|%.2f|%.1f,%.1f,%.1f,%.1f|%ld|%@",
+                     original, original.size.width, original.size.height,
+                     original.scale, cap.top, cap.left, cap.bottom, cap.right,
+                     (long)original.resizingMode, colorID];
+    if (!BMTintCache) {
+        BMTintCache = [NSMutableDictionary dictionary];
+        BMTintCacheOrder = [NSMutableArray array];
+    }
+    NSDictionary *hit = BMTintCache[key];
+    if (hit) return hit[@"tinted"];
+
+    // 生成纯色版：先画原图，再用 SourceIn 填充目标色——
+    // alpha 通道（形状/尾巴/半透明边缘）原样保留，RGB 全换目标色，
+    // 目标色 alpha 与原图 alpha 相乘（调色页透明度生效）。
+    // 只用 UIKit 的 UIGraphics/UIRectFill，不碰 CoreGraphics 链接雷符号。
+    CGSize size = original.size;
+    if (size.width < 1 || size.height < 1) return nil;
+    UIGraphicsBeginImageContextWithOptions(size, NO, original.scale);
+    CGRect rect = CGRectMake(0, 0, size.width, size.height);
+    [original drawInRect:rect];
+    [color setFill];
+    UIRectFillUsingBlendMode(rect, kCGBlendModeSourceIn);
+    UIImage *tinted = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (!tinted) return nil;
+    // 九宫格拉伸参数与原图一致，角/尾巴不被拉变形
+    if (cap.top > 0 || cap.left > 0 || cap.bottom > 0 || cap.right > 0) {
+        tinted = [tinted resizableImageWithCapInsets:cap
+                                        resizingMode:original.resizingMode];
+    }
+    tinted = [tinted imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+
+    BMTintCache[key] = @{@"tinted": tinted, @"original": original};
+    [BMTintCacheOrder addObject:key];
+    while (BMTintCacheOrder.count > kBMTintCacheLimit) {
+        NSString *oldest = BMTintCacheOrder.firstObject;
+        [BMTintCacheOrder removeObjectAtIndex:0];
+        [BMTintCache removeObjectForKey:oldest];
+    }
+    return tinted;
+}
+
+static void BMApplyToCellViewInner(UIView *cellView) {
     UIView *container = BMBubbleContainer(cellView);
     if (!container) return;
     BOOL isSend = BMIsSendContainer(container, cellView);
@@ -159,67 +247,90 @@ static void BMApplyToCellView(UIView *cellView) {
         if (BMClassNameIs(inner, @"YYAsyncImageView")) { bgView = inner; break; }
     }
     if (!bgView) return;
-    UIImage *image = BMBubbleImage(bgView);
-    if (!image || !image.CGImage) return; // 图还没加载好，原样不动等下次 layout
 
     UIColor *bg = BMColorFor(isSend, container.traitCollection);
     UIColor *resolvedBg = [bg resolvedColorWithTraitCollection:container.traitCollection];
+    NSString *colorID = BMColorID(resolvedBg, NULL, NULL, NULL, NULL);
 
-    // 清掉旧版（v1.x 分组圆角）可能残留的 mask/背景层，形状交还原生
+    // 清掉旧版残留：v1.x 分组圆角 mask/背景层、v2.0 纯色盖层；
+    // v2.0 曾隐藏原图，清掉盖层时一并恢复显示。
     if ([container.layer.mask.name isEqualToString:@"BMGroupedMask"]) {
         container.layer.mask = nil;
     }
     for (CALayer *sub in [container.layer.sublayers copy]) {
-        if ([sub.name isEqualToString:@"BMGroupedBg"]) [sub removeFromSuperlayer];
-    }
-
-    // 纯色层盖在原背景图位置（frame 与原图一致，含尾巴多出的 5pt），
-    // mask = 原图 alpha + contentsCenter 九宫格，形状与原生一模一样只换色。
-    CALayer *colorLayer = objc_getAssociatedObject(container, &kBMColorLayerKey);
-    if (!colorLayer || colorLayer.superlayer != container.layer) {
-        colorLayer = [CALayer layer];
-        colorLayer.name = @"BMColorLayer";
-        // 插在背景图之上、文字之下：背景图通常是第一个子视图
-        [container.layer insertSublayer:colorLayer above:bgView.layer];
-        objc_setAssociatedObject(container, &kBMColorLayerKey, colorLayer,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    CGRect f = bgView.frame;
-    if (!(colorLayer.frame.origin.x==f.origin.x && colorLayer.frame.origin.y==f.origin.y &&
-          colorLayer.frame.size.width==f.size.width && colorLayer.frame.size.height==f.size.height)) {
-        colorLayer.frame = f;
-    }
-    if (!colorLayer.backgroundColor || colorLayer.backgroundColor != resolvedBg.CGColor) {
-        colorLayer.backgroundColor = resolvedBg.CGColor;
-    }
-    CALayer *mask = colorLayer.mask;
-    if (!mask) {
-        mask = [CALayer layer];
-        colorLayer.mask = mask;
-    }
-    if (!(mask.frame.origin.x==0 && mask.frame.origin.y==0 &&
-          mask.frame.size.width==f.size.width && mask.frame.size.height==f.size.height)) {
-        mask.frame = CGRectMake(0, 0, f.size.width, f.size.height);
-    }
-    if (mask.contents != (id)image.CGImage) {
-        mask.contents = (id)image.CGImage;
-        mask.contentsScale = image.scale;
-        // 九宫格：capInsets 归一化成 contentsCenter，角/尾巴不拉伸
-        UIEdgeInsets cap = image.capInsets;
-        CGSize imgSize = image.size;
-        if (imgSize.width > 0 && imgSize.height > 0 &&
-            (cap.left > 0 || cap.right > 0 || cap.top > 0 || cap.bottom > 0)) {
-            CGFloat cx = cap.left / imgSize.width;
-            CGFloat cy = cap.top / imgSize.height;
-            CGFloat cw = MAX(1.0 - (cap.left + cap.right) / imgSize.width, 0.01);
-            CGFloat ch = MAX(1.0 - (cap.top + cap.bottom) / imgSize.height, 0.01);
-            mask.contentsCenter = CGRectMake(cx, cy, cw, ch);
-        } else {
-            mask.contentsCenter = CGRectMake(0, 0, 1, 1);
+        if ([sub.name isEqualToString:@"BMGroupedBg"] ||
+            [sub.name isEqualToString:@"BMColorLayer"]) {
+            [sub removeFromSuperlayer];
+            if (bgView.hidden) bgView.hidden = NO;
         }
     }
-    // 原图隐藏，避免半透明色时原生绿/白透出来串色；形状由 mask 保留
-    if (!bgView.hidden) bgView.hidden = YES;
+
+    // 当前显示的图：优先 image 属性；取不到退 layer.contents。
+    UIImage *current = BMBubbleImage(bgView);
+    BOOL viaContents = NO;
+    if (!current && bgView.layer.contents) {
+        // contents 可能是 CGImage；用 contentsScale 还原逻辑尺寸，
+        // contentsCenter（九宫格）不改，染色图同像素尺寸设回即可。
+        CGFloat scale = bgView.layer.contentsScale > 0 ? bgView.layer.contentsScale : 1;
+        current = [UIImage imageWithCGImage:(CGImageRef)bgView.layer.contents
+                                      scale:scale
+                                orientation:UIImageOrientationUp];
+        viaContents = current != nil;
+    }
+    if (!current || !current.CGImage) {
+        // 图还没加载好（异步），原样不动等下次 layout；只记一行诊断
+        static dispatch_once_t onceNoImage;
+        dispatch_once(&onceNoImage, ^{
+            BMLog([NSString stringWithFormat:
+                   @"no bubble image yet: bgView=%@ layer.contents=%@",
+                   NSStringFromClass([bgView class]),
+                   bgView.layer.contents ? @"present" : @"nil"]);
+        });
+        return;
+    }
+
+    UIImage *knownTinted = objc_getAssociatedObject(bgView, &kBMTintedImageKey);
+    NSString *knownColorID = objc_getAssociatedObject(bgView, &kBMTintColorKey);
+    BOOL currentIsTinted = (current == knownTinted) ||
+        (viaContents && knownTinted &&
+         (id)current.CGImage == (id)knownTinted.CGImage);
+    if (currentIsTinted && [knownColorID isEqualToString:colorID]) {
+        // 已是目标色，不重设（文字色状态在下面单独判）
+    } else {
+        // 当前图不是我们染的那张 = 原图（新消息/复用/HL 高亮图/主题换图），
+        // 以它为原图重新染色；当前图是我们染的但颜色变了，用记录的原图重染。
+        UIImage *original = currentIsTinted
+            ? objc_getAssociatedObject(bgView, &kBMOriginalImageKey)
+            : current;
+        if (!original) original = current;
+        UIImage *tinted = BMTintedImage(original, resolvedBg);
+        if (!tinted) return;
+        BOOL didSet = viaContents ? NO : BMSetBubbleImage(bgView, tinted);
+        if (!didSet) {
+            // image 设不进去（非 UIImageView 且无 setImage:）或走 contents 路径：
+            // 直接换 layer.contents，contentsScale/contentsCenter 保持原样。
+            bgView.layer.contents = (id)tinted.CGImage;
+            if (bgView.layer.contentsScale <= 0) {
+                bgView.layer.contentsScale = tinted.scale;
+            }
+            viaContents = YES;
+        }
+        objc_setAssociatedObject(bgView, &kBMOriginalImageKey, original,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bgView, &kBMTintedImageKey, tinted,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bgView, &kBMTintColorKey, colorID,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        static dispatch_once_t onceApply;
+        dispatch_once(&onceApply, ^{
+            BMLog([NSString stringWithFormat:
+                   @"first tint: container frame=%@ isSend=%d color=%@ image=%@ capInsets=%@ via=%@",
+                   NSStringFromCGRect(container.frame), isSend, resolvedBg,
+                   NSStringFromCGSize(original.size),
+                   NSStringFromUIEdgeInsets(original.capInsets),
+                   viaContents ? @"layer.contents" : @"image"]);
+        });
+    }
 
     // 文字颜色：状态没变跳过（方向+颜色版本+深浅模式）
     NSString *state = [NSString stringWithFormat:@"%d-%ld-%ld", isSend,
@@ -239,15 +350,15 @@ static void BMApplyToCellView(UIView *cellView) {
             }
         }
     }
+}
 
-    static dispatch_once_t onceApply;
-    dispatch_once(&onceApply, ^{
-        BMLog([NSString stringWithFormat:
-               @"first apply: container frame=%@ isSend=%d color=%@ image=%@ capInsets=%@",
-               NSStringFromCGRect(container.frame), isSend, resolvedBg,
-               NSStringFromCGSize(image.size),
-               NSStringFromUIEdgeInsets(image.capInsets)]);
-    });
+// 防重入：设回染色图可能触发 layout，嵌套进来直接放行（主线程调用）
+static void BMApplyToCellView(UIView *cellView) {
+    static BOOL applying = NO;
+    if (applying) return;
+    applying = YES;
+    BMApplyToCellViewInner(cellView);
+    applying = NO;
 }
 
 #pragma mark - 改色设置（自绘调色页）
@@ -414,6 +525,14 @@ static void BMApplyToCellView(UIView *cellView) {
 - (UIColor *)draftColor {
     NSString *key = BMColorKey(_isSend, _isDark);
     return _draft[key] ?: BMCustomColor(key) ?: BMDefaultColor(_isSend, _isDark);
+}
+
+// 预览用：当前亮/暗模式下某侧草稿色（没改过则已存/默认）；
+// 正在编辑的那侧直接用当前 HSB，保证拖动时实时变
+- (UIColor *)previewColorForSend:(BOOL)isSend {
+    if (isSend == _isSend) return [self currentColor];
+    NSString *key = BMColorKey(isSend, _isDark);
+    return _draft[key] ?: BMCustomColor(key) ?: BMDefaultColor(isSend, _isDark);
 }
 
 - (void)viewDidLoad {
@@ -658,13 +777,13 @@ static void BMApplyToCellView(UIView *cellView) {
         [reset.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
     ]];
 
-    // 底部气泡预览：3 条同形状气泡（只预览颜色，不做合并形状）
+    // 底部气泡预览：接收左侧 2 条 + 发送右侧 2 条（只预览颜色，不做合并形状）
     _previewBox = [[UIView alloc] init];
     _previewBox.layer.cornerRadius = 14;
     _previewBox.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:_previewBox];
-    NSArray *texts = @[@"气泡预览第一条", @"气泡预览第二条", @"气泡预览第三条"];
-    for (NSInteger i = 0; i < 3; i++) {
+    NSArray *texts = @[@"对方气泡预览", @"对方第二条", @"我的气泡预览", @"我的第二条"];
+    for (NSInteger i = 0; i < 4; i++) {
         UIView *bubble = [[UIView alloc] init];
         CAShapeLayer *layer = [CAShapeLayer layer];
         [bubble.layer addSublayer:layer];
@@ -690,7 +809,7 @@ static void BMApplyToCellView(UIView *cellView) {
         [_previewBox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
         [_previewBox.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
         [_previewBox.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
-        [_previewBox.heightAnchor constraintEqualToConstant:200],
+        [_previewBox.heightAnchor constraintEqualToConstant:248],
     ]];
     [self loadCurrentItem];
 }
@@ -704,13 +823,14 @@ static void BMApplyToCellView(UIView *cellView) {
     if (!_previewBox) return;
     CGFloat boxW = _previewBox.bounds.size.width;
     CGFloat y = 14;
-    UIColor *color = [self currentColor];
-    for (NSInteger i = 0; i < 3; i++) {
+    for (NSInteger i = 0; i < 4; i++) {
+        BOOL isSend = i >= 2; // 前 2 条接收左侧，后 2 条发送右侧
+        UIColor *color = [self previewColorForSend:isSend];
         UIView *bubble = _previewBubbles[i];
         UILabel *label = _previewLabels[i];
         CGSize textSize = [label sizeThatFits:CGSizeMake(boxW - 80, 100)];
         CGFloat w = textSize.width + 28, h = textSize.height + 28;
-        CGFloat x = _isSend ? (boxW - 14 - w) : 14;
+        CGFloat x = isSend ? (boxW - 14 - w) : 14;
         bubble.frame = CGRectMake(x, y, w, h);
         CAShapeLayer *layer = _previewLayers[i];
         layer.frame = bubble.bounds;
@@ -1058,7 +1178,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v2.0 loaded ===");
+        BMLog(@"=== BubbleMerge v2.1 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
