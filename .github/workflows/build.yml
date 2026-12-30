@@ -13,5 +13,5 @@ jobs:
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
-          name: BubbleMergeProbe
-          path: build/BubbleMergeProbe.dylib
+          name: BubbleMerge
+          path: build/BubbleMerge.dylib
