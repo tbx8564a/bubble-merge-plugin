@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v0.5
+// 消息合并分组圆角气泡插件 — 正式版 v0.6
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -12,10 +12,11 @@
 // 本版做法：
 //   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
 //   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
-//     （大 20pt / 小 6pt），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
+//     （大 16pt / 小 5pt，更接近 Muse 的方圆角），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
-//   - 改色设置：聊天页三指长按，一级选白天发送/白天接收/夜晚发送/夜晚接收，
-//     二级选预设色，四项独立存 NSUserDefaults，当前模式立即刷新。
+//   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
+//     一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选预设色，
+//     四项独立存 NSUserDefaults，当前模式立即刷新。
 //
 // 轻量化（硬要求：不发热）：
 //   - 无轮询、无定时器；只在 cell layoutSubviews 时处理。
@@ -35,8 +36,8 @@
 
 #pragma mark - 常量
 
-static const CGFloat kBMBigRadius   = 20.0;
-static const CGFloat kBMSmallRadius = 6.0;
+static const CGFloat kBMBigRadius   = 16.0;
+static const CGFloat kBMSmallRadius = 5.0;
 
 static Class BMTextCellClass = Nil;
 
@@ -408,12 +409,12 @@ static void BMScheduleVisiblePass(UIView *cellView) {
     });
 }
 
-#pragma mark - 改色设置（三指长按聊天页）
+#pragma mark - 改色设置（「我/设置」页顶部按钮行）
 
 @interface BMSettingsHelper : NSObject
 + (instancetype)shared;
 - (void)showSettingsMenu;
-- (void)handleGesture:(UIGestureRecognizer *)gesture;
+- (void)settingsButtonTapped:(id)sender;
 - (void)pickColorForKey:(NSString *)key
                   title:(NSString *)title
                    then:(void (^)(void))then;
@@ -555,8 +556,7 @@ static void BMScheduleVisiblePass(UIView *cellView) {
     [[self topViewController] presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)handleGesture:(UIGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
+- (void)settingsButtonTapped:(id)sender {
     [self showSettingsMenu];
 }
 @end
@@ -576,23 +576,86 @@ static void BM_layoutSubviews(UIView *self, SEL _cmd) {
 }
 
 static IMP orig_viewDidAppear = NULL;
-static char kBMGestureKey;
+static char kBMSettingsButtonKey;
+
+// 设置入口：只对类名含 Setting/More/Profile 的页面（微信「我/设置」页），
+// 顶部加一行「气泡颜色」按钮，点击弹改色菜单。只加一次。
+// 类名不确定：命中的类名写日志；另外每个新出现的非系统 VC 类名记一行
+// （上限 80 个），若没命中可从日志定位真实类名，下一轮补匹配。
+static BOOL BMIsSettingsPage(NSString *className) {
+    return [className rangeOfString:@"Setting"].location != NSNotFound ||
+           [className rangeOfString:@"More"].location != NSNotFound ||
+           [className rangeOfString:@"Profile"].location != NSNotFound;
+}
+
+static UITableView *BMFindTableView(UIView *view, NSInteger depth) {
+    if ([view isKindOfClass:[UITableView class]]) return (UITableView *)view;
+    if (depth <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        UITableView *t = BMFindTableView(sub, depth - 1);
+        if (t) return t;
+    }
+    return nil;
+}
+
+static void BMAddSettingsButton(UIViewController *vc) {
+    if (objc_getAssociatedObject(vc, &kBMSettingsButtonKey)) return;
+    objc_setAssociatedObject(vc, &kBMSettingsButtonKey, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *bar = [[UIView alloc] init];
+    bar.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:@"气泡颜色  ›" forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:16];
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button addTarget:[BMSettingsHelper shared]
+               action:@selector(settingsButtonTapped:)
+     forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:button];
+    [vc.view addSubview:bar];
+    UILayoutGuide *safe = vc.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [bar.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor],
+        [bar.heightAnchor constraintEqualToConstant:52],
+        [button.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [button.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+        [button.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [button.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+    ]];
+    // 表格内容下移一行，避免被按钮行盖住（只加一次，靠上面的关联标记保证）
+    UITableView *table = BMFindTableView(vc.view, 3);
+    if (table) {
+        UIEdgeInsets inset = table.contentInset;
+        inset.top += 52;
+        table.contentInset = inset;
+        table.scrollIndicatorInsets = inset;
+    }
+    BMLog([NSString stringWithFormat:@"settings button added on %@ (table=%@)",
+           NSStringFromClass([vc class]), table ? @"found" : @"none"]);
+}
+
 static void BM_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) {
         ((void (*)(id, SEL, BOOL))orig_viewDidAppear)(self, _cmd, animated);
     }
-    // viewDidAppear 时 view 已就绪再加手势，只加一次
-    if (objc_getAssociatedObject(self, &kBMGestureKey)) return;
-    objc_setAssociatedObject(self, &kBMGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UILongPressGestureRecognizer *gesture =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:[BMSettingsHelper shared]
-                                                      action:@selector(handleGesture:)];
-    gesture.numberOfTouchesRequired = 3;
-    gesture.minimumPressDuration = 0.8;
-    gesture.cancelsTouchesInView = NO;
-    [self.view addGestureRecognizer:gesture];
-    BMLog([NSString stringWithFormat:@"three-finger gesture added: %@",
-           [self.view.gestureRecognizers containsObject:gesture] ? @"OK" : @"FAILED"]);
+    NSString *className = NSStringFromClass([self class]);
+    if (BMIsSettingsPage(className)) {
+        BMAddSettingsButton(self);
+        return;
+    }
+    // 诊断：记录新出现的非系统 VC 类名（每个只记一次，上限 80）
+    static NSMutableSet<NSString *> *seen;
+    static dispatch_once_t onceSeen;
+    dispatch_once(&onceSeen, ^{ seen = [NSMutableSet set]; });
+    if (seen.count < 80 && ![seen containsObject:className] &&
+        ![className hasPrefix:@"UI"] && ![className hasPrefix:@"_"]) {
+        [seen addObject:className];
+        BMLog([NSString stringWithFormat:@"vc seen: %@", className]);
+    }
 }
 
 // 安全 swizzle：先用 class_addMethod 把原实现复制到目标类自己身上
@@ -615,7 +678,7 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v0.5 loaded ===");
+        BMLog(@"=== BubbleMerge v0.6 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
@@ -624,10 +687,12 @@ static void BMInit(void) {
         BMLog([NSString stringWithFormat:@"layoutSubviews hook: %@",
                layoutOK ? @"OK" : @"FAILED"]);
 
-        Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
-        BMLog([NSString stringWithFormat:@"BaseMsgContentViewController: %@",
-               chatCls ? @"found" : @"NOT FOUND"]);
-        BOOL loadOK = BMSwizzleOnClass(chatCls, @selector(viewDidAppear:),
+        // 设置入口 hook：优先微信基类 MMUIViewController（覆盖其子类页面），
+        // 不存在才退回 UIViewController。只做类名匹配，轻量。
+        Class vcCls = NSClassFromString(@"MMUIViewController") ?: [UIViewController class];
+        BMLog([NSString stringWithFormat:@"viewDidAppear hook class: %@",
+               NSStringFromClass(vcCls)]);
+        BOOL loadOK = BMSwizzleOnClass(vcCls, @selector(viewDidAppear:),
                                        (IMP)BM_viewDidAppear, &orig_viewDidAppear);
         BMLog([NSString stringWithFormat:@"viewDidAppear hook: %@",
                loadOK ? @"OK" : @"FAILED"]);
