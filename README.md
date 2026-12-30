@@ -1,19 +1,19 @@
-# 消息合并分组圆角气泡插件（正式版 v0.5）
+# 消息合并分组圆角气泡插件（正式版 v0.6）
 
 目标：微信气泡改成 Muse App 形状——连发消息按单条/第一条/中间/最后一条，
 靠头像侧圆角大小不同；发送/接收气泡颜色可自定义（默认发送黑、接收白）。
 环境：微信 8.0.81，LCSign 注入 arm64 dylib，非越狱。
 硬要求：轻量化，手机不能发热。
 
-## v0.5 做什么
+## v0.6 做什么
 - 只处理文本气泡（TextMessageCellView）。图片/语音/分享卡片不动，
   避免误伤内容图，后续版本再跟随。
-- 分组圆角：大 20pt / 小 6pt。
+- 分组圆角：大 16pt / 小 5pt（v0.5 的 20/6 太圆像药丸，调方接近 Muse）。
   单条靠头像下角小；连发第一条下角小、中间条上下都小、
   最后一条上角小下角大；其余角大圆角。
 - 气泡改色：隐藏原背景图（含小尾巴），容器底色改色 + mask 圆角；
   文字色按底色亮度自动黑/白。深色模式默认接收气泡深灰。
-- 设置入口：聊天页**三指长按**，一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选颜色，四项独立保存，当前模式立即刷新
+- 设置入口：「我/设置」页顶部「气泡颜色」按钮行（v0.6 去掉三指长按），一级选白天发送/白天接收/夜晚发送/夜晚接收，二级选颜色，四项独立保存，当前模式立即刷新
   （预设：黑/白/微信绿/蓝/粉/灰，或恢复默认），存 NSUserDefaults。
 - 轻量化：无轮询无定时器，只在 cell layout 时处理；
   状态缓存（尺寸/位置/方向/颜色版本没变就跳过）；
@@ -33,13 +33,13 @@
 
 ## 编译（GitHub Actions 云端 Mac）
 推送后 Actions 自动跑 Build dylib（macos-15 runner），
-Artifacts 下载 BubbleMergeProbe，解压得到 .dylib。
-（产物名沿用探针版 BubbleMergeProbe.dylib，避免改 workflow。）
+Artifacts 下载 BubbleMerge，解压得到 BubbleMerge.dylib。
+（v0.6 起产物改名；workflow 文件 GitHub App 无权改，需浏览器改 artifact 名/路径，本地副本已改好。）
 
 ## 注入
 1. 把 dylib 传到手机，LCSign 导入微信插件列表，LoadControl 开启。
 2. 杀掉微信重开，进聊天看文本气泡形状和颜色。
-3. 改色：聊天页三指长按。
+3. 改色：「我/设置」页顶部「气泡颜色」按钮。
 
 ## 未验证项（需真机确认）
 - RichTextView 是否吃 setTextColor（富文本可能自带颜色；
@@ -47,8 +47,8 @@ Artifacts 下载 BubbleMergeProbe，解压得到 .dylib。
 - TextMessageCellView 的 layoutSubviews 是否为微信自有实现
   （若只是 UIView 原生实现，本版会主动不 hook，气泡不会变样，
   需换 hook 点）。
-- BaseMsgContentViewController 的 viewDidLoad 同理，
-  若未重写则三指长按设置入口不生效（默认黑白仍可用）。
+- 设置入口类名匹配（Setting/More/Profile）未真机验证：若「我/设置」页
+  没出现按钮，看 BubbleMerge.log 的 vc seen / settings button added 行定位真实类名。
 - 分组判断在群聊多人连发、屏外邻居、关头像设置下的准确性。
 - 与主题盒子/锤子助手/WeChatStyle 等现有插件叠加时的冲突
   （建议先关掉其他气泡类插件再测本版）。
