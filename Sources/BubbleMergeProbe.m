@@ -322,12 +322,12 @@ static void BMApplyToCellView(UIView *cellView) {
         objc_setAssociatedObject(container, &kBMBgLayerKey, bgLayer,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!CGRectEqualToRect(bgLayer.frame, container.bounds)) {
+    if (!(bgLayer.frame.origin.x==container.bounds.origin.x && bgLayer.frame.origin.y==container.bounds.origin.y && bgLayer.frame.size.width==container.bounds.size.width && bgLayer.frame.size.height==container.bounds.size.height)) {
         bgLayer.frame = container.bounds;
     }
     if (bgLayer.path != path.CGPath) bgLayer.path = path.CGPath;
     if (!bgLayer.fillColor ||
-        !CGColorEqualToColor(bgLayer.fillColor, resolvedBg.CGColor)) {
+        bgLayer.fillColor != resolvedBg.CGColor) {
         bgLayer.fillColor = resolvedBg.CGColor;
     }
 
@@ -341,7 +341,7 @@ static void BMApplyToCellView(UIView *cellView) {
         mask.name = @"BMGroupedMask";
         container.layer.mask = mask;
     }
-    if (!CGRectEqualToRect(mask.frame, container.bounds)) {
+    if (!(mask.frame.origin.x==container.bounds.origin.x && mask.frame.origin.y==container.bounds.origin.y && mask.frame.size.width==container.bounds.size.width && mask.frame.size.height==container.bounds.size.height)) {
         mask.frame = container.bounds;
     }
     if (mask.path != path.CGPath) mask.path = path.CGPath;
