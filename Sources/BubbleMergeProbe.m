@@ -1,5 +1,5 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — 正式版 v1.1
+// 消息合并分组圆角气泡插件 — 正式版 v1.2
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
 // 探针实测结构（2026-12-30，微信 8.0.81）：
@@ -12,7 +12,9 @@
 // 本版做法：
 //   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
 //   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
-//     （大 18pt / 小 6pt），不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
+//     （大 22pt / 小 8pt，背景层与 mask 纵向各扩展 5pt 共加高 10pt，
+//     接近 Muse 气泡高度与内边距；文字/时间原位不动），
+//     不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
 //   - 分组判断：同侧邻居 + 头像信号（有头像=一组最后一 条）+ 时间 cell 断开。
 //   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
 //     自绘调色页：发送/接收 + 亮/深四项一页切换，Hex/色板/色相条/RGBA
@@ -37,8 +39,9 @@
 
 #pragma mark - 常量
 
-static const CGFloat kBMBigRadius   = 18.0;
-static const CGFloat kBMSmallRadius = 6.0;
+static const CGFloat kBMBigRadius   = 22.0;
+static const CGFloat kBMSmallRadius = 8.0;
+static const CGFloat kBMExpandY     = 5.0; // 背景上下各扩展，气泡共加高 10pt
 
 static Class BMTextCellClass = Nil;
 
@@ -298,6 +301,13 @@ static void BMApplyToCellView(UIView *cellView) {
     BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
     CGSize size = container.bounds.size;
     if (size.width < 1 || size.height < 1) return;
+    // Muse 气泡更高：背景层与 mask 纵向扩展，文字/时间保持原位形成内边距
+    CGRect bgFrame = CGRectMake(container.bounds.origin.x,
+                                container.bounds.origin.y - kBMExpandY,
+                                size.width, size.height + kBMExpandY * 2);
+    CGSize bgSize = bgFrame.size;
+    container.clipsToBounds = NO;
+    cellView.clipsToBounds = NO;
     // 间距不改（微信原生间距与 Muse 一致）；只清掉可能残留的 transform
     if (container.transform.tx != 0 || container.transform.ty != 0) {
         { CGAffineTransform t = {1,0,0,1,0,0}; container.transform = t; }
@@ -318,7 +328,7 @@ static void BMApplyToCellView(UIView *cellView) {
         container.backgroundColor = [UIColor clearColor];
     }
 
-    UIBezierPath *path = BMGroupedPath(size, pos, isSend); // 路径走缓存
+    UIBezierPath *path = BMGroupedPath(bgSize, pos, isSend); // 路径走缓存（扩展后尺寸）
 
     // 自加背景层填色（不依赖容器底色），插到最底层
     CAShapeLayer *bgLayer = objc_getAssociatedObject(container, &kBMBgLayerKey);
@@ -329,8 +339,8 @@ static void BMApplyToCellView(UIView *cellView) {
         objc_setAssociatedObject(container, &kBMBgLayerKey, bgLayer,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!(bgLayer.frame.origin.x==container.bounds.origin.x && bgLayer.frame.origin.y==container.bounds.origin.y && bgLayer.frame.size.width==container.bounds.size.width && bgLayer.frame.size.height==container.bounds.size.height)) {
-        bgLayer.frame = container.bounds;
+    if (!(bgLayer.frame.origin.x==bgFrame.origin.x && bgLayer.frame.origin.y==bgFrame.origin.y && bgLayer.frame.size.width==bgFrame.size.width && bgLayer.frame.size.height==bgFrame.size.height)) {
+        bgLayer.frame = bgFrame;
     }
     if (bgLayer.path != path.CGPath) bgLayer.path = path.CGPath;
     if (!bgLayer.fillColor ||
@@ -348,8 +358,8 @@ static void BMApplyToCellView(UIView *cellView) {
         mask.name = @"BMGroupedMask";
         container.layer.mask = mask;
     }
-    if (!(mask.frame.origin.x==container.bounds.origin.x && mask.frame.origin.y==container.bounds.origin.y && mask.frame.size.width==container.bounds.size.width && mask.frame.size.height==container.bounds.size.height)) {
-        mask.frame = container.bounds;
+    if (!(mask.frame.origin.x==bgFrame.origin.x && mask.frame.origin.y==bgFrame.origin.y && mask.frame.size.width==bgFrame.size.width && mask.frame.size.height==bgFrame.size.height)) {
+        mask.frame = bgFrame;
     }
     if (mask.path != path.CGPath) mask.path = path.CGPath;
 
@@ -844,8 +854,8 @@ static void BMScheduleVisiblePass(UIView *cellView) {
         [NSLayoutConstraint activateConstraints:@[
             [label.leadingAnchor constraintEqualToAnchor:bubble.leadingAnchor constant:14],
             [label.trailingAnchor constraintEqualToAnchor:bubble.trailingAnchor constant:-14],
-            [label.topAnchor constraintEqualToAnchor:bubble.topAnchor constant:9],
-            [label.bottomAnchor constraintEqualToAnchor:bubble.bottomAnchor constant:-9],
+            [label.topAnchor constraintEqualToAnchor:bubble.topAnchor constant:14],
+            [label.bottomAnchor constraintEqualToAnchor:bubble.bottomAnchor constant:-14],
         ]];
     }
     [NSLayoutConstraint activateConstraints:@[
@@ -853,7 +863,7 @@ static void BMScheduleVisiblePass(UIView *cellView) {
         [_previewBox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
         [_previewBox.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
         [_previewBox.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
-        [_previewBox.heightAnchor constraintEqualToConstant:168],
+        [_previewBox.heightAnchor constraintEqualToConstant:200],
     ]];
     [self loadCurrentItem];
 }
@@ -873,7 +883,7 @@ static void BMScheduleVisiblePass(UIView *cellView) {
         UIView *bubble = _previewBubbles[i];
         UILabel *label = _previewLabels[i];
         CGSize textSize = [label sizeThatFits:CGSizeMake(boxW - 80, 100)];
-        CGFloat w = textSize.width + 28, h = textSize.height + 18;
+        CGFloat w = textSize.width + 28, h = textSize.height + 28;
         CGFloat x = _isSend ? (boxW - 14 - w) : 14;
         bubble.frame = CGRectMake(x, y, w, h);
         CAShapeLayer *layer = _previewLayers[i];
@@ -1218,10 +1228,34 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
     return YES;
 }
 
+
+// 文本行加高 10pt，给扩展后的气泡留间距防重叠。
+// 只认已可见 cell 里有 TextMessageCellView 的行；识别不了不加高（只扩展背景）。
+// 防重入：heightForRow 里取 cellForRow 只读已可见 cell，不创建新 cell。
+static IMP orig_heightForRow = NULL;
+static BOOL BMInHeightHook = NO;
+static CGFloat BM_heightForRow(UIViewController *self, SEL _cmd,
+                               UITableView *table, NSIndexPath *indexPath) {
+    CGFloat h = orig_heightForRow
+        ? ((CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))orig_heightForRow)(self, _cmd, table, indexPath)
+        : 0;
+    if (h <= 26 || BMInHeightHook || !BMTextCellClass) return h;
+    BMInHeightHook = YES;
+    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath];
+    BOOL isText = NO;
+    if (cell) {
+        for (UIView *sub in cell.contentView.subviews) {
+            if ([sub isKindOfClass:BMTextCellClass]) { isText = YES; break; }
+        }
+    }
+    BMInHeightHook = NO;
+    return isText ? h + kBMExpandY * 2 : h;
+}
+
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v1.1 loaded ===");
+        BMLog(@"=== BubbleMerge v1.2 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
@@ -1239,6 +1273,16 @@ static void BMInit(void) {
                                        (IMP)BM_viewDidAppear, &orig_viewDidAppear);
         BMLog([NSString stringWithFormat:@"viewDidAppear hook: %@",
                loadOK ? @"OK" : @"FAILED"]);
+
+        // 文本行加高 hook：聊天基类 BaseMsgContentViewController，
+        // 失败只扩展背景不加行高，记日志
+        Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
+        BOOL heightOK = chatCls && BMSwizzleOnClass(chatCls,
+            @selector(tableView:heightForRowAtIndexPath:),
+            (IMP)BM_heightForRow, &orig_heightForRow);
+        BMLog([NSString stringWithFormat:@"heightForRow hook: %@ (class=%@)",
+               heightOK ? @"OK" : @"FAILED/SKIPPED",
+               chatCls ? NSStringFromClass(chatCls) : @"NOT FOUND"]);
         // 类不存在就什么都不做，绝不崩
     });
 }
