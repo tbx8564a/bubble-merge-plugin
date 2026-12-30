@@ -132,7 +132,7 @@ static BOOL BMHasNameLabel(UIView *cellView) {
 
 // 发送/接收：容器中心在 cell 中线哪边
 static BOOL BMIsSendContainer(UIView *container, UIView *cellView) {
-    return CGRectGetMidX(container.frame) > cellView.bounds.size.width / 2.0;
+    return ((container.frame).origin.x + (container.frame).size.width * 0.5) > cellView.bounds.size.width / 2.0;
 }
 
 #pragma mark - 分组判断
