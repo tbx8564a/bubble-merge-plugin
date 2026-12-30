@@ -1,39 +1,21 @@
 // BubbleMergeProbe.m
-// 消息合并分组圆角气泡插件 — v1.4（分组只看相邻行，不依赖头像信号）
+// 气泡改色插件 — v2.0（只改颜色，不改形状、不合并）
 // 目标：微信 8.0.81 / LCSign 注入 / arm64 dylib
 //
-// 探针实测结构（2026-12-30，微信 8.0.81）：
-//   TextMessageCellView 内有一个普通 UIView 气泡容器
-//   （接收 frame.x≈62 / 发送靠右），内含 YYAsyncImageView（气泡背景图，
-//   带小尾巴、宽比容器多 5pt）、RichTextView（文字）、UILabel（时间小字）。
-//   头像 MMHeadImageView：接收 x=12 / 发送 x=364。注意头像只在主题盒子
-//   开消息合并时才连发隐藏，关合并时每条都有，不能拿它判分组。
-//   时间分隔是独立的 ChatTimeCellView。
+// 做法：保留微信原生气泡图（YYAsyncImageView，含尾巴/圆角原样），
+// 把它的图片 alpha 当 mask，上面盖一层纯色 CALayer 只换颜色；
+// mask 用 contentsCenter 按图片 capInsets 做九宫格拉伸，
+// 角和尾巴不被拉变形。文字色按底色亮度自动黑/白。
+// 不做分组、不做圆角 mask、不改行高、不动间距。
 //
-// 本版做法：
-//   - 只处理 TextMessageCellView（图片/语音/分享卡片不动，避免误伤内容图）。
-//   - 隐藏 YYAsyncImageView 背景图，自加 CAShapeLayer 背景层填色+分组圆角
-//     （大 20.5pt / 小 4.5pt，2026-12-30 按 Tian 的 Muse 截图逐像素拟合；
-//     不再纵向扩展，扩展 5pt 会让连发气泡互相重叠；文字/时间原位不动），
-//     不依赖容器 backgroundColor（可能被微信/主题盒子清掉）。
-//   - 分组判断（v1.4）：只看 tableView 相邻行——相邻行是同侧
-//     TextMessageCellView 且中间无 ChatTimeCellView 即同组；
-//     头像信号不作必要条件（关主题盒子合并时每条都有头像，旧判法全失效）。
-//   - 改色设置：「我/设置」页顶部「气泡颜色」按钮行（不要三指手势），
-//     自绘调色页：发送/接收 + 亮/深四项一页切换，Hex/色板/色相条/RGBA
-//     滑杆/预设色/底部3条连发气泡预览，确认才保存、取消不保存，
-//     四项独立存 NSUserDefaults，保存后立即刷新。
+// 改色设置：「我/设置」页顶部「气泡颜色」按钮（不要三指），
+// 自绘调色页：发送/接收 + 亮/深四项一页切换，Hex/饱和度板/色相条/
+// RGBA 滑杆/预设/底部气泡预览，确认才保存、取消不保存，
+// 四项独立存 NSUserDefaults，保存后立即刷新。
 //
-// 轻量化（硬要求：不发热）：
-//   - 无轮询、无定时器；只在 cell layoutSubviews 时处理。
-//   - 每次 layout 轻量确保背景图 hidden/背景层/mask 在位（值没变不重设），
-//     防微信复用或主题盒子在 layout 后覆盖；缓存只省路径计算。
-//   - mask 路径按 尺寸+位置+方向 缓存复用。
-//   - 邻居修正用 dispatch_async 合并成一轮可见 cell 检查，不逐个重复跑。
-//   - 诊断日志只写启动/hook 结果几行到 Documents/BubbleMerge.log，不写滚动日志。
-//
-// 不崩原则：所有微信类 NSClassFromString 动态查找，找不到就跳过；
-//           识别不了的气泡容器原样不动。
+// 轻量化：无轮询无定时器，只在 cell layout 时确保颜色层在位
+// （值没变不重设）；诊断日志只写启动几行。
+// 不崩：微信类动态查找，找不到跳过；识别不了的容器原样不动。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -42,9 +24,6 @@
 
 #pragma mark - 常量
 
-static const CGFloat kBMBigRadius   = 20.5; // 截图拟合 61.5px@3x
-static const CGFloat kBMSmallRadius = 4.5;  // 截图拟合 13.5px@3x
-static const CGFloat kBMExpandY     = 0.0; // 不扩展：连发组内间距约 4pt，扩展必重叠
 
 static Class BMTextCellClass = Nil;
 
@@ -66,12 +45,6 @@ static void BMLog(NSString *line) {
     [fh closeFile];
 }
 
-typedef NS_ENUM(NSInteger, BMGroupPosition) {
-    BMGroupSingle = 0,  // 单条：四角全大（胶囊）
-    BMGroupFirst  = 1,  // 连发第一条：靠头像下边角小，其余大
-    BMGroupMiddle = 2,  // 连发中间条：靠头像上下边角都小
-    BMGroupLast   = 3   // 连发最后一条：靠头像上边角小，其余大
-};
 
 #pragma mark - 颜色设置（NSUserDefaults）
 
@@ -150,227 +123,109 @@ static UIView *BMFindSubview(UIView *view, NSString *className) {
     return nil;
 }
 
-// 群聊里一组第一条带昵称标签
-static BOOL BMHasNameLabel(UIView *cellView) {
-    return BMFindSubview(cellView, @"MMCPLabel") != nil;
-}
 
 // 发送/接收：容器中心在 cell 中线哪边
 static BOOL BMIsSendContainer(UIView *container, UIView *cellView) {
     return ((container.frame).origin.x + (container.frame).size.width * 0.5) > cellView.bounds.size.width / 2.0;
 }
 
-#pragma mark - 分组判断
-
-// 邻居 cell 的信息：是否时间分隔、是否文本消息、同侧方向、是否带群聊昵称标签。
-// 返回 NO 表示邻居不存在/屏外不可见/识别不了（该侧视为断开，按单条侧处理）。
-// 只认 TextMessageCellView：图片/语音/分享等其他 cell 一律断开同组。
-static BOOL BMNeighborInfo(UITableView *table, NSIndexPath *indexPath,
-                           BOOL *outIsTime, BOOL *outIsText,
-                           BOOL *outIsSend, BOOL *outHasName) {
-    *outIsTime = NO; *outIsText = NO; *outIsSend = NO; *outHasName = NO;
-    if (!table || !indexPath) return NO;
-    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath]; // 只读可见 cell，不创建
-    if (!cell) return NO; // 屏外拿不到，视为断开
-    for (UIView *sub in cell.contentView.subviews) {
-        NSString *name = NSStringFromClass([sub class]);
-        if (![name hasSuffix:@"CellView"]) continue;
-        if ([name isEqualToString:@"ChatTimeCellView"]) {
-            *outIsTime = YES;
-            return YES;
-        }
-        if (![name isEqualToString:@"TextMessageCellView"]) return YES; // 非文本，断开
-        UIView *container = BMBubbleContainer(sub);
-        if (!container) return NO; // 容器识别不了，视为断开
-        *outIsText = YES;
-        *outIsSend = BMIsSendContainer(container, sub); // 容器中心定发送/接收
-        *outHasName = BMHasNameLabel(sub);
-        return YES;
-    }
-    return NO;
-}
-
-static BMGroupPosition BMGroupPositionForCellView(UIView *cellView, BOOL isSend) {
-    // 向上找 UITableViewCell 和 UITableView
-    UITableViewCell *cell = nil;
-    UITableView *table = nil;
-    for (UIView *v = cellView.superview; v; v = v.superview) {
-        if (!cell && [v isKindOfClass:[UITableViewCell class]]) cell = (UITableViewCell *)v;
-        if ([v isKindOfClass:[UITableView class]]) { table = (UITableView *)v; break; }
-    }
-    if (!cell || !table) return BMGroupSingle;
-    NSIndexPath *indexPath = [table indexPathForCell:cell];
-    if (!indexPath) return BMGroupSingle;
-
-    // 上一条同组？只看相邻行：同侧文本消息即同组，不看头像。
-    // 本条带群聊昵称标签 = 新组开头（换人了），与上一条断开。
-    BOOL prevSame = NO;
-    if (indexPath.row > 0 && !BMHasNameLabel(cellView)) {
-        BOOL isTime, isText, nSend, nName;
-        NSIndexPath *prev = [NSIndexPath indexPathForRow:indexPath.row - 1
-                                               inSection:indexPath.section];
-        if (BMNeighborInfo(table, prev, &isTime, &isText, &nSend, &nName)) {
-            prevSame = !isTime && isText && (nSend == isSend);
-        }
-    }
-
-    // 下一条同组？同理只看相邻行；下一条带昵称标签 = 它是新组开头，断开。
-    // 下一条屏外拿不到时视为断开（本条按组尾/单条处理），滚动进来后
-    // 邻居修正会重跑可见 cell 自动纠正。
-    BOOL nextSame = NO;
-    {
-        BOOL isTime, isText, nSend, nName;
-        NSIndexPath *next = [NSIndexPath indexPathForRow:indexPath.row + 1
-                                               inSection:indexPath.section];
-        if (BMNeighborInfo(table, next, &isTime, &isText, &nSend, &nName)) {
-            nextSame = !isTime && isText && (nSend == isSend) && !nName;
-        }
-    }
-
-    if (prevSame && nextSame)  return BMGroupMiddle;
-    if (prevSame)              return BMGroupLast;
-    if (nextSame)              return BMGroupFirst;
-    return BMGroupSingle;
-}
-
-#pragma mark - 圆角 mask（路径缓存）
-
-static NSMutableDictionary<NSString *, UIBezierPath *> *BMPathCache(void) {
-    static NSMutableDictionary *cache;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
-    return cache;
-}
-
-static UIBezierPath *BMGroupedPath(CGSize size, BMGroupPosition pos, BOOL isSend) {
-    NSString *key = [NSString stringWithFormat:@"%.0fx%.0f-%ld-%d",
-                     size.width, size.height, (long)pos, isSend];
-    NSMutableDictionary *cache = BMPathCache();
-    UIBezierPath *cached = cache[key];
-    if (cached) return cached;
-
-    CGFloat big = MIN(kBMBigRadius, MIN(size.width, size.height) / 2.0);
-    CGFloat small = MIN(kBMSmallRadius, big);
-    CGFloat tl = big, tr = big, br = big, bl = big;
-    // Muse 截图逐像素拟合（2026-12-30，Tian 的 1-4 条对照图）：
-    // 靠头像一侧、与同组邻居相接的角是小角，其余全是大角。
-    // 单条四角全大；第一条靠头像下边角小；中间条靠头像上下都小；
-    // 最后一条靠头像上边角小。非头像侧永远大。
-    BOOL avatarTopSmall    = (pos == BMGroupMiddle || pos == BMGroupLast);
-    BOOL avatarBottomSmall = (pos == BMGroupFirst  || pos == BMGroupMiddle);
-    if (isSend) { // 头像在右
-        if (avatarTopSmall)    tr = small;
-        if (avatarBottomSmall) br = small;
-    } else {      // 头像在左
-        if (avatarTopSmall)    tl = small;
-        if (avatarBottomSmall) bl = small;
-    }
-    CGFloat w = size.width, h = size.height;
-    UIBezierPath *path = [UIBezierPath bezierPath];
-    [path moveToPoint:CGPointMake(tl, 0)];
-    [path addLineToPoint:CGPointMake(w - tr, 0)];
-    [path addArcWithCenter:CGPointMake(w - tr, tr) radius:tr
-                startAngle:-M_PI_2 endAngle:0 clockwise:YES];
-    [path addLineToPoint:CGPointMake(w, h - br)];
-    [path addArcWithCenter:CGPointMake(w - br, h - br) radius:br
-                startAngle:0 endAngle:M_PI_2 clockwise:YES];
-    [path addLineToPoint:CGPointMake(bl, h)];
-    [path addArcWithCenter:CGPointMake(bl, h - bl) radius:bl
-                startAngle:M_PI_2 endAngle:M_PI clockwise:YES];
-    [path addLineToPoint:CGPointMake(0, tl)];
-    [path addArcWithCenter:CGPointMake(tl, tl) radius:tl
-                startAngle:M_PI endAngle:M_PI * 1.5 clockwise:YES];
-    [path closePath];
-
-    if (cache.count > 200) [cache removeAllObjects]; // 防无限增长
-    cache[key] = path;
-    return path;
-}
-
-#pragma mark - 应用气泡样式（状态缓存，滑动不重复算）
+#pragma mark - 应用气泡颜色（原生形状，只换色）
 
 static char kBMStateKey;
-static char kBMScheduledKey;
+static char kBMColorLayerKey;
 
-static char kBMBgLayerKey;
+// 取气泡背景图：YYAsyncImageView 是 UIImageView 子类时有 image 属性。
+// 【未验证】8.0.81 该类是否暴露 image、异步加载完成时机；取不到就本轮不动，
+// 下次 layout 再试，绝不隐藏原图导致气泡消失。
+static UIImage *BMBubbleImage(UIView *bgView) {
+    if ([bgView isKindOfClass:[UIImageView class]]) {
+        return ((UIImageView *)bgView).image;
+    }
+    if ([bgView respondsToSelector:@selector(image)]) {
+        id img = ((id (*)(id, SEL))objc_msgSend)(bgView, @selector(image));
+        if ([img isKindOfClass:[UIImage class]]) return img;
+    }
+    return nil;
+}
 
 static void BMApplyToCellView(UIView *cellView) {
     UIView *container = BMBubbleContainer(cellView);
     if (!container) return;
     BOOL isSend = BMIsSendContainer(container, cellView);
-    BMGroupPosition pos = BMGroupPositionForCellView(cellView, isSend);
-    CGSize size = container.bounds.size;
-    if (size.width < 1 || size.height < 1) return;
-    // Muse 气泡更高：背景层与 mask 纵向扩展，文字/时间保持原位形成内边距
-    CGRect bgFrame = CGRectMake(container.bounds.origin.x,
-                                container.bounds.origin.y - kBMExpandY,
-                                size.width, size.height + kBMExpandY * 2);
-    CGSize bgSize = bgFrame.size;
-    container.clipsToBounds = NO;
-    cellView.clipsToBounds = NO;
-    // 间距不改（微信原生间距与 Muse 一致）；只清掉可能残留的 transform
-    if (container.transform.tx != 0 || container.transform.ty != 0) {
-        { CGAffineTransform t = {1,0,0,1,0,0}; container.transform = t; }
+    if (container.bounds.size.width < 1 || container.bounds.size.height < 1) return;
+
+    UIView *bgView = nil;
+    for (UIView *inner in container.subviews) {
+        if (BMClassNameIs(inner, @"YYAsyncImageView")) { bgView = inner; break; }
     }
+    if (!bgView) return;
+    UIImage *image = BMBubbleImage(bgView);
+    if (!image || !image.CGImage) return; // 图还没加载好，原样不动等下次 layout
+
     UIColor *bg = BMColorFor(isSend, container.traitCollection);
     UIColor *resolvedBg = [bg resolvedColorWithTraitCollection:container.traitCollection];
 
-    // 每次 layout 都确保（轻量判断，值没变不重设）：
-    // 微信复用 cell 会重显背景图，主题盒子/锤子可能在 layout 后覆盖，
-    // 不能靠状态缓存整段跳过。
-    for (UIView *inner in container.subviews) {
-        if (BMClassNameIs(inner, @"YYAsyncImageView") && !inner.hidden) {
-            inner.hidden = YES;
-        }
+    // 清掉旧版（v1.x 分组圆角）可能残留的 mask/背景层，形状交还原生
+    if ([container.layer.mask.name isEqualToString:@"BMGroupedMask"]) {
+        container.layer.mask = nil;
     }
-    if (container.backgroundColor != nil &&
-        ![container.backgroundColor isEqual:[UIColor clearColor]]) {
-        container.backgroundColor = [UIColor clearColor];
+    for (CALayer *sub in [container.layer.sublayers copy]) {
+        if ([sub.name isEqualToString:@"BMGroupedBg"]) [sub removeFromSuperlayer];
     }
 
-    UIBezierPath *path = BMGroupedPath(bgSize, pos, isSend); // 路径走缓存（扩展后尺寸）
-
-    // 自加背景层填色（不依赖容器底色），插到最底层
-    CAShapeLayer *bgLayer = objc_getAssociatedObject(container, &kBMBgLayerKey);
-    if (!bgLayer || bgLayer.superlayer != container.layer) {
-        bgLayer = [CAShapeLayer layer];
-        bgLayer.name = @"BMGroupedBg";
-        [container.layer insertSublayer:bgLayer atIndex:0];
-        objc_setAssociatedObject(container, &kBMBgLayerKey, bgLayer,
+    // 纯色层盖在原背景图位置（frame 与原图一致，含尾巴多出的 5pt），
+    // mask = 原图 alpha + contentsCenter 九宫格，形状与原生一模一样只换色。
+    CALayer *colorLayer = objc_getAssociatedObject(container, &kBMColorLayerKey);
+    if (!colorLayer || colorLayer.superlayer != container.layer) {
+        colorLayer = [CALayer layer];
+        colorLayer.name = @"BMColorLayer";
+        // 插在背景图之上、文字之下：背景图通常是第一个子视图
+        [container.layer insertSublayer:colorLayer above:bgView.layer];
+        objc_setAssociatedObject(container, &kBMColorLayerKey, colorLayer,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (!(bgLayer.frame.origin.x==bgFrame.origin.x && bgLayer.frame.origin.y==bgFrame.origin.y && bgLayer.frame.size.width==bgFrame.size.width && bgLayer.frame.size.height==bgFrame.size.height)) {
-        bgLayer.frame = bgFrame;
+    CGRect f = bgView.frame;
+    if (!(colorLayer.frame.origin.x==f.origin.x && colorLayer.frame.origin.y==f.origin.y &&
+          colorLayer.frame.size.width==f.size.width && colorLayer.frame.size.height==f.size.height)) {
+        colorLayer.frame = f;
     }
-    if (bgLayer.path != path.CGPath) bgLayer.path = path.CGPath;
-    if (!bgLayer.fillColor ||
-        bgLayer.fillColor != resolvedBg.CGColor) {
-        bgLayer.fillColor = resolvedBg.CGColor;
+    if (!colorLayer.backgroundColor || colorLayer.backgroundColor != resolvedBg.CGColor) {
+        colorLayer.backgroundColor = resolvedBg.CGColor;
     }
+    CALayer *mask = colorLayer.mask;
+    if (!mask) {
+        mask = [CALayer layer];
+        colorLayer.mask = mask;
+    }
+    if (!(mask.frame.origin.x==0 && mask.frame.origin.y==0 &&
+          mask.frame.size.width==f.size.width && mask.frame.size.height==f.size.height)) {
+        mask.frame = CGRectMake(0, 0, f.size.width, f.size.height);
+    }
+    if (mask.contents != (id)image.CGImage) {
+        mask.contents = (id)image.CGImage;
+        mask.contentsScale = image.scale;
+        // 九宫格：capInsets 归一化成 contentsCenter，角/尾巴不拉伸
+        UIEdgeInsets cap = image.capInsets;
+        CGSize imgSize = image.size;
+        if (imgSize.width > 0 && imgSize.height > 0 &&
+            (cap.left > 0 || cap.right > 0 || cap.top > 0 || cap.bottom > 0)) {
+            CGFloat cx = cap.left / imgSize.width;
+            CGFloat cy = cap.top / imgSize.height;
+            CGFloat cw = MAX(1.0 - (cap.left + cap.right) / imgSize.width, 0.01);
+            CGFloat ch = MAX(1.0 - (cap.top + cap.bottom) / imgSize.height, 0.01);
+            mask.contentsCenter = CGRectMake(cx, cy, cw, ch);
+        } else {
+            mask.contentsCenter = CGRectMake(0, 0, 1, 1);
+        }
+    }
+    // 原图隐藏，避免半透明色时原生绿/白透出来串色；形状由 mask 保留
+    if (!bgView.hidden) bgView.hidden = YES;
 
-    // mask 圆角裁剪（复用已有 mask layer，被覆盖掉就重加）
-    CAShapeLayer *mask = nil;
-    if ([container.layer.mask isKindOfClass:[CAShapeLayer class]] &&
-        [container.layer.mask.name isEqualToString:@"BMGroupedMask"]) {
-        mask = (CAShapeLayer *)container.layer.mask;
-    } else {
-        mask = [CAShapeLayer layer];
-        mask.name = @"BMGroupedMask";
-        container.layer.mask = mask;
-    }
-    if (!(mask.frame.origin.x==bgFrame.origin.x && mask.frame.origin.y==bgFrame.origin.y && mask.frame.size.width==bgFrame.size.width && mask.frame.size.height==bgFrame.size.height)) {
-        mask.frame = bgFrame;
-    }
-    if (mask.path != path.CGPath) mask.path = path.CGPath;
-
-    // 文字颜色：状态没变跳过（尺寸+位置+方向+颜色版本+深浅模式）
-    NSString *state = [NSString stringWithFormat:@"%.0fx%.0f-%ld-%d-%ld-%ld",
-                       size.width, size.height, (long)pos, isSend,
+    // 文字颜色：状态没变跳过（方向+颜色版本+深浅模式）
+    NSString *state = [NSString stringWithFormat:@"%d-%ld-%ld", isSend,
                        (long)BMColorVersion,
                        (long)container.traitCollection.userInterfaceStyle];
-    BOOL stateChanged =
-        ![objc_getAssociatedObject(container, &kBMStateKey) isEqualToString:state];
-    if (stateChanged) {
+    if (![objc_getAssociatedObject(container, &kBMStateKey) isEqualToString:state]) {
         objc_setAssociatedObject(container, &kBMStateKey, state,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIColor *textColor = BMTextColorForBackground(bg, container.traitCollection);
@@ -387,39 +242,11 @@ static void BMApplyToCellView(UIView *cellView) {
 
     static dispatch_once_t onceApply;
     dispatch_once(&onceApply, ^{
-        BOOL bgHidden = YES;
-        for (UIView *inner in container.subviews) {
-            if (BMClassNameIs(inner, @"YYAsyncImageView") && !inner.hidden) bgHidden = NO;
-        }
         BMLog([NSString stringWithFormat:
-               @"first apply: container frame=%@ isSend=%d pos=%ld color=%@ bgImageHidden=%d bgLayer=%@",
-               NSStringFromCGRect(container.frame), isSend, (long)pos,
-               resolvedBg, bgHidden,
-               bgLayer.superlayer == container.layer ? @"inPlace" : @"MISSING"]);
-    });
-}
-
-// 邻居可能后于本 cell layout，合并一轮可见 cell 修正（每 runloop 至多一轮）
-static void BMScheduleVisiblePass(UIView *cellView) {
-    UITableView *table = nil;
-    for (UIView *v = cellView.superview; v; v = v.superview) {
-        if ([v isKindOfClass:[UITableView class]]) { table = (UITableView *)v; break; }
-    }
-    if (!table) return;
-    if (objc_getAssociatedObject(table, &kBMScheduledKey)) return;
-    objc_setAssociatedObject(table, &kBMScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak UITableView *weakTable = table;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UITableView *t = weakTable;
-        if (!t) return;
-        objc_setAssociatedObject(t, &kBMScheduledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        Class textCls = BMTextCellClass;
-        if (!textCls) return;
-        for (UITableViewCell *cell in t.visibleCells) {
-            for (UIView *sub in cell.contentView.subviews) {
-                if ([sub isKindOfClass:textCls]) BMApplyToCellView(sub);
-            }
-        }
+               @"first apply: container frame=%@ isSend=%d color=%@ image=%@ capInsets=%@",
+               NSStringFromCGRect(container.frame), isSend, resolvedBg,
+               NSStringFromCGSize(image.size),
+               NSStringFromUIEdgeInsets(image.capInsets)]);
     });
 }
 
@@ -831,12 +658,12 @@ static void BMScheduleVisiblePass(UIView *cellView) {
         [reset.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
     ]];
 
-    // 底部气泡预览：3 条连发（第一条四角全大、后两条靠头像上角小）
+    // 底部气泡预览：3 条同形状气泡（只预览颜色，不做合并形状）
     _previewBox = [[UIView alloc] init];
     _previewBox.layer.cornerRadius = 14;
     _previewBox.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:_previewBox];
-    NSArray *texts = @[@"气泡预览第一条", @"连发第二条", @"连发第三条"];
+    NSArray *texts = @[@"气泡预览第一条", @"气泡预览第二条", @"气泡预览第三条"];
     for (NSInteger i = 0; i < 3; i++) {
         UIView *bubble = [[UIView alloc] init];
         CAShapeLayer *layer = [CAShapeLayer layer];
@@ -877,7 +704,6 @@ static void BMScheduleVisiblePass(UIView *cellView) {
     if (!_previewBox) return;
     CGFloat boxW = _previewBox.bounds.size.width;
     CGFloat y = 14;
-    BMGroupPosition positions[3] = {BMGroupFirst, BMGroupMiddle, BMGroupLast};
     UIColor *color = [self currentColor];
     for (NSInteger i = 0; i < 3; i++) {
         UIView *bubble = _previewBubbles[i];
@@ -888,7 +714,8 @@ static void BMScheduleVisiblePass(UIView *cellView) {
         bubble.frame = CGRectMake(x, y, w, h);
         CAShapeLayer *layer = _previewLayers[i];
         layer.frame = bubble.bounds;
-        layer.path = BMGroupedPath(CGSizeMake(w, h), positions[i], _isSend).CGPath;
+        layer.path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, w, h)
+                                                cornerRadius:MIN(18, h / 2.0)].CGPath;
         layer.fillColor = color.CGColor;
         label.textColor = BMTextColorForBackground(color, self.traitCollection);
         y += h + 6;
@@ -1124,7 +951,6 @@ static void BM_layoutSubviews(UIView *self, SEL _cmd) {
     // 只处理文本气泡；hook 点若落在父类实现上，其他 cell 类型直接放行
     if (BMTextCellClass && [self isKindOfClass:BMTextCellClass]) {
         BMApplyToCellView(self);
-        BMScheduleVisiblePass(self);
     }
 }
 
@@ -1229,33 +1055,10 @@ static BOOL BMSwizzleOnClass(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
 }
 
 
-// 文本行加高 10pt，给扩展后的气泡留间距防重叠。
-// 只认已可见 cell 里有 TextMessageCellView 的行；识别不了不加高（只扩展背景）。
-// 防重入：heightForRow 里取 cellForRow 只读已可见 cell，不创建新 cell。
-static IMP orig_heightForRow = NULL;
-static BOOL BMInHeightHook = NO;
-static CGFloat BM_heightForRow(UIViewController *self, SEL _cmd,
-                               UITableView *table, NSIndexPath *indexPath) {
-    CGFloat h = orig_heightForRow
-        ? ((CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))orig_heightForRow)(self, _cmd, table, indexPath)
-        : 0;
-    if (h <= 26 || BMInHeightHook || !BMTextCellClass) return h;
-    BMInHeightHook = YES;
-    UITableViewCell *cell = [table cellForRowAtIndexPath:indexPath];
-    BOOL isText = NO;
-    if (cell) {
-        for (UIView *sub in cell.contentView.subviews) {
-            if ([sub isKindOfClass:BMTextCellClass]) { isText = YES; break; }
-        }
-    }
-    BMInHeightHook = NO;
-    return isText ? h + kBMExpandY * 2 : h;
-}
-
 __attribute__((constructor))
 static void BMInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BMLog(@"=== BubbleMerge v1.4 loaded ===");
+        BMLog(@"=== BubbleMerge v2.0 loaded ===");
         BMTextCellClass = NSClassFromString(@"TextMessageCellView");
         BMLog([NSString stringWithFormat:@"TextMessageCellView: %@",
                BMTextCellClass ? @"found" : @"NOT FOUND"]);
@@ -1274,15 +1077,6 @@ static void BMInit(void) {
         BMLog([NSString stringWithFormat:@"viewDidAppear hook: %@",
                loadOK ? @"OK" : @"FAILED"]);
 
-        // 文本行加高 hook：聊天基类 BaseMsgContentViewController，
-        // 失败只扩展背景不加行高，记日志
-        Class chatCls = NSClassFromString(@"BaseMsgContentViewController");
-        BOOL heightOK = chatCls && BMSwizzleOnClass(chatCls,
-            @selector(tableView:heightForRowAtIndexPath:),
-            (IMP)BM_heightForRow, &orig_heightForRow);
-        BMLog([NSString stringWithFormat:@"heightForRow hook: %@ (class=%@)",
-               heightOK ? @"OK" : @"FAILED/SKIPPED",
-               chatCls ? NSStringFromClass(chatCls) : @"NOT FOUND"]);
         // 类不存在就什么都不做，绝不崩
     });
 }
